@@ -47,6 +47,16 @@ function acknowledgementMessage(collector: string, amount: number, fee: string, 
     + 'Your official receipt follows once the RMV cashier records it.';
 }
 
+/**
+ * Realtime (2026-11-29): a cash turnover was collected, received or resolved. Cashiers, admins and the
+ * collecting sales staff reload Cash Flow and the dashboard's Cash to Receive / Pending Turnover count.
+ */
+export function emitCashCollectionsChanged(salesStaffId: unknown) {
+  emitRoleEvent(Role.CASHIER, 'cash:updated', {});
+  emitRoleEvent(Role.ADMIN, 'cash:updated', {});
+  if (salesStaffId) emitUserEvent(String(salesStaffId), 'cash:updated', {});
+}
+
 async function staffName(userId: string) {
   const user = await User.findById(userId).select('firstName lastName');
   return user ? `${user.firstName} ${user.lastName}`.trim() : 'The sales staff';
@@ -193,6 +203,7 @@ export async function collectOcularFeeOnSite(
   );
   emitRoleEvent(Role.CASHIER, 'payments:queue-updated', { type: 'onsite_cash_collected', paymentId: payment._id.toString() });
   emitUserEvent(appointment.customerId.toString(), 'payments:queue-updated', { type: 'payment_reviewed', paymentId: payment._id.toString() });
+  emitCashCollectionsChanged(salesStaffId);
 
   return { appointment: claimed, payment, collectionNumber, collection };
 }
@@ -300,6 +311,7 @@ export async function collectDesignFeeOnSite(
     '/cash',
     salesStaffId,
   );
+  emitCashCollectionsChanged(salesStaffId);
 
   return { project: result.project, payment: result.payment, collectionNumber, collection };
 }
