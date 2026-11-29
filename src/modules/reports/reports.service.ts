@@ -14,6 +14,7 @@ import { matchesListingStage, resolveProjectStages } from '../projects/project-s
 import { getProjectPaymentDue } from '../payments/payment-due.js';
 import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-status-groups.js';
 import { countPendingReportGroupsForSalesStaff } from '../visit-reports/visit-reports.service.js';
+import { countCashToReceive, countUnresolvedDiscrepancies } from '../cash/cash-scope.js';
 
 type LifecycleEscalationProfile = {
   ownerTeam: string;
@@ -804,7 +805,8 @@ const EMPTY_DASHBOARD_SUMMARY = {
   fabricationInProgress: 0,
   conversionRate: 0,
   pendingVisitReports: 0,
-  pendingCashPayments: 0,
+  cashToReceive: 0,
+  discrepanciesToReview: 0,
   totalUsers: 0,
   pendingBlueprints: 0,
   completedToday: 0,
@@ -869,7 +871,8 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       totalAppointmentsToday,
       fabricationInProgress,
       pendingVisitReports,
-      pendingCashPayments,
+      cashToReceive,
+      discrepanciesToReview,
       totalUsers,
       pendingBlueprints,
       completedToday,
@@ -924,13 +927,14 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       userId && userRoles?.includes(Role.SALES_STAFF)
         ? countPendingReportGroupsForSalesStaff(userId)
         : Promise.resolve(0),
-      // Count appointments with pending cash payment (scoped to sales staff)
-      Appointment.countDocuments({
-        ocularFeeStatus: 'cash_pending',
-        ...(userRoles?.includes(Role.SALES_STAFF) && !userRoles?.includes(Role.ADMIN) && userId
-          ? { salesStaffId: userId }
-          : {}),
-      }).exec(),
+      // Cash collected on site that the cashier has not received yet (2026-11-29). Same scope and status as
+      // Cash Flow's "To Receive" list: sales staff count only their own turnovers. Unpaid cash ocular fees
+      // (ocularFeeStatus cash_pending) are not cash on hand and stay out of this count.
+      userId && userRoles?.some(r => [Role.SALES_STAFF, Role.CASHIER, Role.ADMIN].includes(r as Role))
+        ? countCashToReceive(userId, userRoles)
+        : Promise.resolve(0),
+      // Admin-only: cash discrepancies no admin has resolved yet (Cash Flow, Unresolved filter).
+      userRoles?.includes(Role.ADMIN) ? countUnresolvedDiscrepancies() : Promise.resolve(0),
       // Admin-only: total active users
       User.countDocuments({ isActive: true }).exec(),
       // Admin-only: blueprints pending customer review
@@ -984,7 +988,8 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       fabricationInProgress,
       conversionRate,
       pendingVisitReports,
-      pendingCashPayments,
+      cashToReceive,
+      discrepanciesToReview,
       totalUsers,
       pendingBlueprints,
       completedToday,

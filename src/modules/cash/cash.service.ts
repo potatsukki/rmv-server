@@ -5,7 +5,8 @@ import { AppError, ErrorCode } from '../../utils/appError.js';
 import { CashCollectionStatus, AuditAction, NotificationCategory, Role, AppointmentStatus, AppointmentType } from '../../utils/constants.js';
 import { createAndSendNotification, notifyRole } from '../notifications/socket.service.js';
 import { formatCurrency } from '../../utils/helpers.js';
-import { collectOcularFeeOnSite, issueCollectionReceipt } from './onsite-fee.service.js';
+import { collectOcularFeeOnSite, emitCashCollectionsChanged, issueCollectionReceipt } from './onsite-fee.service.js';
+import { cashCollectionScope } from './cash-scope.js';
 import type {
   RecordCashCollectionInput,
   ReceiveCashInput,
@@ -94,6 +95,7 @@ export async function recordCashCollection(
     `Sales staff collected ${formatCurrency(input.amountCollected)} for appointment.`,
     `/cash/${collection._id}`,
   );
+  emitCashCollectionsChanged(salesStaffId);
 
   return collection;
 }
@@ -161,6 +163,7 @@ export async function receiveCash(
       `The cashier received ${formatCurrency(input.amountReceived)} of the ${formatCurrency(collection.amountCollected)} you collected. An admin will review the difference.`,
       '/cash',
     );
+    emitCashCollectionsChanged(collection.salesStaffId);
 
     return { collection, discrepancy };
   }
@@ -188,6 +191,7 @@ export async function receiveCash(
     `The cashier received the ${formatCurrency(input.amountReceived)} you collected.`,
     '/cash',
   );
+  emitCashCollectionsChanged(collection.salesStaffId);
 
   return { collection };
 }
@@ -231,11 +235,19 @@ export async function resolveDiscrepancy(
     ipAddress: ip,
     userAgent: ua,
   });
+  emitCashCollectionsChanged(discrepancy.salesStaffId);
 
   return discrepancy;
 }
 
 // ── List Collections ──
+
+const CASH_COLLECTION_STATUSES = Object.values(CashCollectionStatus) as string[];
+
+function positiveInt(value: string | undefined, fallback: number) {
+  const parsed = parseInt(value ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 export async function listCashCollections(query: {
   status?: string;
@@ -243,17 +255,19 @@ export async function listCashCollections(query: {
   page?: string;
   limit?: string;
 }, actorId: string, actorRoles: Role[]) {
-  const page = parseInt(query.page || '1');
-  const limit = Math.min(parseInt(query.limit || '20'), 100);
-  const filter: Record<string, unknown> = {};
+  const page = positiveInt(query.page, 1);
+  const limit = Math.min(positiveInt(query.limit, 20), 100);
+  const filter: Record<string, unknown> = cashCollectionScope(actorId, actorRoles);
 
-  // Sales staff see only their own
-  if (actorRoles.includes(Role.SALES_STAFF) && !actorRoles.some(r => [Role.ADMIN, Role.CASHIER].includes(r))) {
-    filter.salesStaffId = actorId;
+  if (query.status && query.status !== 'all') {
+    if (typeof query.status !== 'string' || !CASH_COLLECTION_STATUSES.includes(query.status)) {
+      throw AppError.badRequest('Unknown cash collection status', ErrorCode.VALIDATION_ERROR);
+    }
+    filter.status = query.status;
   }
-
-  if (query.status) filter.status = query.status;
-  if (query.salesStaffId && !filter.salesStaffId) filter.salesStaffId = query.salesStaffId;
+  if (typeof query.salesStaffId === 'string' && query.salesStaffId && !filter.salesStaffId) {
+    filter.salesStaffId = query.salesStaffId;
+  }
 
   const [collections, total] = await Promise.all([
     CashCollection.find(filter)
@@ -268,7 +282,7 @@ export async function listCashCollections(query: {
     CashCollection.countDocuments(filter),
   ]);
 
-  return collections;
+  return { items: collections, total, page, limit, hasMore: page * limit < total };
 }
 
 // ── List Discrepancies ──
@@ -278,11 +292,16 @@ export async function listDiscrepancies(query: {
   page?: string;
   limit?: string;
 }) {
-  const page = parseInt(query.page || '1');
-  const limit = Math.min(parseInt(query.limit || '20'), 100);
+  const page = positiveInt(query.page, 1);
+  const limit = Math.min(positiveInt(query.limit, 20), 100);
   const filter: Record<string, unknown> = {};
 
-  if (query.resolved !== undefined) filter.resolved = query.resolved === 'true';
+  if (query.resolved !== undefined && query.resolved !== 'all') {
+    if (query.resolved !== 'true' && query.resolved !== 'false') {
+      throw AppError.badRequest('resolved must be true, false or all', ErrorCode.VALIDATION_ERROR);
+    }
+    filter.resolved = query.resolved === 'true';
+  }
 
   const [discrepancies, total] = await Promise.all([
     CashDiscrepancy.find(filter)
@@ -295,7 +314,7 @@ export async function listDiscrepancies(query: {
     CashDiscrepancy.countDocuments(filter),
   ]);
 
-  return discrepancies;
+  return { items: discrepancies, total, page, limit, hasMore: page * limit < total };
 }
 
 // ── List Pending Cash Appointments (for Sales Staff) ──

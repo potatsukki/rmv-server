@@ -14,6 +14,8 @@ const dashboardMocks = vi.hoisted(() => ({
   projectItemFind: vi.fn(),
   fabricationCount: vi.fn(),
   fabricationAggregate: vi.fn(),
+  cashCount: vi.fn(),
+  discrepancyCount: vi.fn(),
 }));
 
 const { mockAuditAggregate, mockAuditCountDocuments } = vi.hoisted(() => ({
@@ -42,7 +44,8 @@ vi.mock('../../models/index.js', () => ({
   Appointment: { countDocuments: dashboardMocks.appointmentCount },
   FabricationUpdate: { countDocuments: dashboardMocks.fabricationCount, aggregate: dashboardMocks.fabricationAggregate },
   User: { countDocuments: dashboardMocks.userCount },
-  CashCollection: {},
+  CashCollection: { countDocuments: dashboardMocks.cashCount },
+  CashDiscrepancy: { countDocuments: dashboardMocks.discrepancyCount },
   VisitReport: {},
   Blueprint: { countDocuments: dashboardMocks.blueprintCount, distinct: dashboardMocks.blueprintDistinct },
   ProjectItem: { find: dashboardMocks.projectItemFind },
@@ -97,7 +100,7 @@ describe('dashboard pending payment projects', () => {
     vi.clearAllMocks();
     for (const count of [dashboardMocks.projectCount, dashboardMocks.paymentCount,
       dashboardMocks.appointmentCount, dashboardMocks.userCount, dashboardMocks.blueprintCount,
-      dashboardMocks.fabricationCount]) {
+      dashboardMocks.fabricationCount, dashboardMocks.cashCount, dashboardMocks.discrepancyCount]) {
       count.mockReturnValue(mockExecValue(0));
     }
     dashboardMocks.paymentAggregate.mockReturnValue(mockExecValue([]));
@@ -290,6 +293,35 @@ describe('dashboard pending payment projects', () => {
         customerId: 'customer-1',
         ...buildAppointmentStatusGroupFilter('requested'),
       });
+    });
+
+    it.each([
+      ['cashier', 'cashier-1', ['cashier'], {}],
+      ['admin', 'admin-1', ['admin'], {}],
+      ['sales staff (own turnovers only)', 'sales-1', ['sales_staff'], { salesStaffId: 'sales-1' }],
+    ])('counts collected cash to receive for the %s, not unpaid cash ocular fees', async (_label, userId, roles, scope) => {
+      dashboardMocks.cashCount.mockReturnValue(mockExecValue(6));
+      const summary = await getDashboardSummary(userId, roles);
+      expect(summary.cashToReceive).toBe(6);
+      expect(dashboardMocks.cashCount).toHaveBeenCalledWith({ ...scope, status: 'collected' });
+      expect(dashboardMocks.appointmentCount).not.toHaveBeenCalledWith(expect.objectContaining({ ocularFeeStatus: 'cash_pending' }));
+      expect(summary).not.toHaveProperty('pendingCashPayments');
+    });
+
+    it('counts unresolved cash discrepancies for the admin only', async () => {
+      dashboardMocks.discrepancyCount.mockReturnValue(mockExecValue(2));
+      expect((await getDashboardSummary('admin-1', ['admin'])).discrepanciesToReview).toBe(2);
+      expect(dashboardMocks.discrepancyCount).toHaveBeenCalledWith({ resolved: false });
+      dashboardMocks.discrepancyCount.mockClear();
+      expect((await getDashboardSummary('cashier-1', ['cashier'])).discrepanciesToReview).toBe(0);
+      expect((await getDashboardSummary('sales-1', ['sales_staff'])).discrepanciesToReview).toBe(0);
+      expect(dashboardMocks.discrepancyCount).not.toHaveBeenCalled();
+    });
+
+    it('does not count cash for roles without Cash Flow', async () => {
+      dashboardMocks.cashCount.mockReturnValue(mockExecValue(6));
+      expect((await getDashboardSummary('agent-1', ['appointment_agent'])).cashToReceive).toBe(0);
+      expect(dashboardMocks.cashCount).not.toHaveBeenCalled();
     });
 
     it('keeps the cashier count as proofs awaiting verification', async () => {
