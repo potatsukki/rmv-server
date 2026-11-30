@@ -24,7 +24,7 @@ router.get('/gcash/flagged', authenticate, authorize(Role.CASHIER), asyncHandler
   res.json({ success: true, data: await listPendingPayments(req.query as { page?: string; limit?: string }, true) });
 }));
 const GCASH_QUEUE_FILTERS: GcashQueueFilter[] = ['all', 'pending', 'verified', 'rejected', 'flagged'];
-// Admin can view the GCash queue/history (read-only); approving and rejecting stay cashier-only.
+// Cashier and Admin (the backup cashier, QA 2026-11-30) see the GCash queue/history and approve or reject.
 router.get('/gcash/queue', authenticate, authorize(Role.CASHIER, Role.ADMIN), asyncHandler(async (req, res) => {
   const filter = GCASH_QUEUE_FILTERS.find((value) => value === req.query.filter) ?? 'pending';
   res.json({ success: true, data: await listGcashPayments(filter, req.query as { page?: string; limit?: string }) });
@@ -40,10 +40,10 @@ router.post('/gcash/submit', authenticate, authorize(Role.CUSTOMER), validate(su
   if (req.body.bookingId) await recordOcularFeeNonRefundableAck(req.body.bookingId, req.userId!);
   res.status(201).json({ success: true, data: await submitGcash(req.body, req.userId!) });
 }));
-router.post('/gcash/:id/approve', authenticate, authorize(Role.CASHIER), validate(verifyPaymentSchema), asyncHandler(async (req, res) => {
+router.post('/gcash/:id/approve', authenticate, authorize(Role.CASHIER, Role.ADMIN), validate(verifyPaymentSchema), asyncHandler(async (req, res) => {
   res.json({ success: true, data: await reviewGcash(req.params.id as string, req.userId!, req.userRoles!, 'paid', undefined, req.body.signatureKey) });
 }));
-router.post('/gcash/:id/reject', authenticate, authorize(Role.CASHIER), validate(declinePaymentSchema), asyncHandler(async (req, res) => {
+router.post('/gcash/:id/reject', authenticate, authorize(Role.CASHIER, Role.ADMIN), validate(declinePaymentSchema), asyncHandler(async (req, res) => {
   res.json({ success: true, data: await reviewGcash(req.params.id as string, req.userId!, req.userRoles!, 'rejected', req.body.reason) });
 }));
 

@@ -54,6 +54,7 @@ vi.mock('../notifications/socket.service.js', () => ({
   notifyUsers: vi.fn(),
   emitUserEvent: vi.fn(),
   emitRoleEvent: vi.fn(),
+  emitPaymentsQueueUpdated: vi.fn(),
 }));
 
 vi.mock('../notifications/email.service.js', () => ({

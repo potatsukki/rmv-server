@@ -11,7 +11,7 @@ import {
 } from '../../utils/constants.js';
 import { appointmentStateMachine } from '../../utils/stateMachine.js';
 import {
-  createAndSendNotification, emitRoleEvent, notifyBookingAgentAppointmentSuccessful, notifyBookingAgents, notifyRole,
+  createAndSendNotification, emitPaymentsQueueUpdated, notifyBookingAgentAppointmentSuccessful, notifyBookingAgents, notifyRole,
   notifyRoleExcept, notifyUsers,
 } from '../notifications/socket.service.js';
 import { describeAppointmentForNotification, formatNotificationDate } from '../../utils/notification-format.js';
@@ -3348,7 +3348,7 @@ async function markOcularFeePaidViaPaymongo(appointment: import('../../models/Ap
     `${appointment.appointmentNumber || 'A booking'} paid ${amount} through PayMongo QR Ph. Verify it in Ocular Fees.`,
     '/payments?tab=ocular-fees',
   );
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', { type: 'ocular_fee_qrph_paid', appointmentId: appointment._id.toString() });
+  emitPaymentsQueueUpdated({ type: 'ocular_fee_qrph_paid', appointmentId: appointment._id.toString() });
 }
 
 // ── Handle PayMongo Webhook: Payment Paid ──
@@ -3555,7 +3555,10 @@ export async function recordOcularFee(
   if (appointment.ocularFeePaymentMethod === PaymentMethod.GCASH) throw AppError.badRequest('GCash payments must be reviewed in the cashier payment verification queue');
 
   if (input.paymentMethod === PaymentMethod.GCASH) throw AppError.badRequest('GCash payments require customer submission and cashier verification');
-  if (appointment.paymentStatus && !actorRoles.includes(Role.CASHIER)) throw AppError.forbidden('Only a cashier can record this cash payment');
+  // The Admin records cash too, as the backup cashier (QA 2026-11-30).
+  if (appointment.paymentStatus && !actorRoles.some((role) => role === Role.CASHIER || role === Role.ADMIN)) {
+    throw AppError.forbidden('Only a cashier or admin can record this cash payment');
+  }
   if (appointment.paymentStatus && input.paymentMethod === PaymentMethod.CASH) {
     const { recordBookingCash } = await import('../payments/gcash.service.js');
     await recordBookingCash(appointmentId, actorId, actorRoles);

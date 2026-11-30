@@ -8,7 +8,7 @@ import {
   PaymentStageStatus, PaymentMethod, ProjectStatus, AuditAction, NotificationCategory, Role,
 } from '../../utils/constants.js';
 import { paymentStateMachine } from '../../utils/stateMachine.js';
-import { createAndSendNotification, notifyRole, notifyUsers, emitRoleEvent } from '../notifications/socket.service.js';
+import { createAndSendNotification, notifyRole, notifyUsers, emitPaymentsQueueUpdated } from '../notifications/socket.service.js';
 import { sendPaymentVerifiedEmail, sendPaymentDeclinedEmail } from '../notifications/email.service.js';
 import { formatCurrency, generateReceiptNumber } from '../../utils/helpers.js';
 import { createStageCheckoutSession } from '../../services/paymongo.service.js';
@@ -416,7 +416,7 @@ export async function verifyPayment(
     { excludeUserId: actorId },
   );
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'payment_verified',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
@@ -501,7 +501,7 @@ export async function declinePayment(
     { excludeUserId: actorId },
   );
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'payment_declined',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
@@ -1006,7 +1006,7 @@ export async function requestStageCashPayment(
     '/cashier-queue',
   );
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'payment_submitted',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
@@ -1095,7 +1095,7 @@ export async function handleStagePaymongoPayment(checkoutSessionId: string) {
     `/cashier-queue`,
   );
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'payment_submitted',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
@@ -1178,7 +1178,7 @@ export async function simulateStagePayment(
     `/cashier-queue`,
   );
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'payment_submitted',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
@@ -1326,7 +1326,7 @@ export async function recordCashPayment(
     }, cashReceipt.buffer.length > 0 ? cashReceipt.buffer : undefined);
   }
 
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: 'cash_payment_recorded',
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),

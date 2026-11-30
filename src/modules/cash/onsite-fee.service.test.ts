@@ -41,6 +41,7 @@ vi.mock('../notifications/socket.service.js', () => ({
   notifyUsers: mocks.notifyUsers,
   notifyRoleExcept: mocks.notifyRoleExcept,
   emitRoleEvent: vi.fn(),
+  emitPaymentsQueueUpdated: vi.fn(),
   emitUserEvent: vi.fn(),
 }));
 vi.mock('../payments/payments.service.js', () => ({ issueGcashReceipt: mocks.issueReceipt }));

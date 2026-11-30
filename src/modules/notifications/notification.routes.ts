@@ -1,42 +1,34 @@
 import { Router } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { authenticate } from '../../middleware/auth.js';
-import { Notification } from '../../models/index.js';
 import { Request, Response } from 'express';
+import {
+  countUnreadNotifications,
+  listNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  parseNotificationListQuery,
+} from './notification-list.js';
 
 const router = Router();
 
-// Get notifications for current user
+// The current user's notifications. Search (q) and the page's chip conditions are applied before
+// pagination (2026-11-30); see notification-list.ts.
 router.get(
   '/',
   authenticate,
   asyncHandler(async (req: Request, res: Response) => {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = Math.min(parseInt(req.query.limit as string) || 20, 100);
-    const unreadOnly = req.query.unreadOnly === 'true';
+    const query = parseNotificationListQuery(req.query);
+    res.json({ success: true, data: await listNotifications(req.userId!, query) });
+  }),
+);
 
-    const filter: Record<string, unknown> = { userId: req.userId };
-    if (unreadOnly) filter.isRead = false;
-
-    const [notifications, total] = await Promise.all([
-      Notification.find(filter)
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit),
-      Notification.countDocuments(filter),
-    ]);
-
-    const unreadCount = await Notification.countDocuments({ userId: req.userId, isRead: false });
-
-    res.json({
-      success: true,
-      data: {
-        items: notifications,
-        total,
-        hasMore: page * limit < total,
-        unreadCount,
-      },
-    });
+// The one unread count for the bell, the sidebar and the Notifications page.
+router.get(
+  '/unread-count',
+  authenticate,
+  asyncHandler(async (req: Request, res: Response) => {
+    res.json({ success: true, data: { unreadCount: await countUnreadNotifications(req.userId!) } });
   }),
 );
 
@@ -45,11 +37,8 @@ router.patch(
   '/:id/read',
   authenticate,
   asyncHandler(async (req: Request, res: Response) => {
-    await Notification.findOneAndUpdate(
-      { _id: req.params.id, userId: req.userId },
-      { isRead: true },
-    );
-    res.json({ success: true, data: { message: 'Marked as read' } });
+    const { unreadCount } = await markNotificationRead(req.userId!, String(req.params.id));
+    res.json({ success: true, data: { message: 'Marked as read', unreadCount } });
   }),
 );
 
@@ -58,11 +47,8 @@ router.patch(
   '/read-all',
   authenticate,
   asyncHandler(async (req: Request, res: Response) => {
-    await Notification.updateMany(
-      { userId: req.userId, isRead: false },
-      { isRead: true },
-    );
-    res.json({ success: true, data: { message: 'All notifications marked as read' } });
+    const { marked, unreadCount } = await markAllNotificationsRead(req.userId!);
+    res.json({ success: true, data: { message: 'All notifications marked as read', marked, unreadCount } });
   }),
 );
 

@@ -182,7 +182,8 @@ router.post(
 router.post(
   '/:id/ocular-fee',
   authenticate,
-  authorize(Role.APPOINTMENT_AGENT, Role.SALES_STAFF, Role.CASHIER),
+  // Admin added 2026-11-30: Ocular Fees → "Record Cash Received" as the backup cashier.
+  authorize(Role.APPOINTMENT_AGENT, Role.SALES_STAFF, Role.CASHIER, Role.ADMIN),
   validate(recordOcularFeeSchema),
   ctrl.recordOcularFee,
 );

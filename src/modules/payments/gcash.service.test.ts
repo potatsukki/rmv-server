@@ -22,14 +22,15 @@ vi.mock('../projects/fabrication-start.js', () => ({
   handleInitialFabricationPaymentVerified: vi.fn(),
   notifyFabricationTeamPaymentVerified: vi.fn(),
 }));
-vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: vi.fn(), notifyRole: vi.fn(), emitRoleEvent: vi.fn(), emitUserEvent: vi.fn(), notifyUsers: vi.fn() }));
+vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: vi.fn(), notifyRole: vi.fn(), emitRoleEvent: vi.fn(), emitUserEvent: vi.fn(), notifyUsers: vi.fn(), emitPaymentsQueueUpdated: vi.fn() }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() } }));
 
 import { resolveGcashTarget, submitGcash, reviewGcash, getGcashContext, recordBookingCash } from './gcash.service.js';
 import { gcashTargetSchema, submitGcashSchema } from './gcash.validation.js';
-import { Role, PaymentMethod, PaymentStageStatus, AppointmentStatus } from '../../utils/constants.js';
+import { Role, PaymentMethod, PaymentStageStatus, AppointmentStatus, NotificationCategory } from '../../utils/constants.js';
 import { authorize } from '../../middleware/rbac.js';
 import { notifyFabricationTeamPaymentVerified } from '../projects/fabrication-start.js';
+import { createAndSendNotification, emitPaymentsQueueUpdated } from '../notifications/socket.service.js';
 
 const customerId = '111111111111111111111111';
 const bookingId = '222222222222222222222222';
@@ -195,8 +196,9 @@ describe('GCash ownership and submission', () => {
 });
 
 describe('GCash cashier decisions', () => {
-  it.each([[Role.CUSTOMER], [Role.ADMIN], [Role.SALES_STAFF]])('denies non-cashier role %s', async (...roles) => {
-    await expect(reviewGcash(paymentId, cashierId, roles as Role[], 'paid')).rejects.toThrow('Only a cashier');
+  // Admin is the backup cashier since 2026-11-30, so only these roles are refused.
+  it.each([[Role.CUSTOMER], [Role.SALES_STAFF], [Role.ENGINEER]])('denies role %s', async (...roles) => {
+    await expect(reviewGcash(paymentId, cashierId, roles as Role[], 'paid')).rejects.toThrow('Only a cashier or admin');
     expect(db.transaction).not.toHaveBeenCalled();
   });
   it('rejects whitespace reasons', async () => {
@@ -285,6 +287,83 @@ describe('GCash cashier decisions', () => {
     db.lockFind.mockReturnValue(query({ appointmentId: customerId }));
     await expect(reviewGcash(paymentId, cashierId, [Role.CASHIER], 'paid')).rejects.toThrow('slot is no longer available');
     expect(db.receipt).not.toHaveBeenCalled();
+  });
+});
+
+describe('Admin as the backup cashier (QA 2026-11-30)', () => {
+  const adminId = '555555555555555555555555';
+  const salesId = '666666666666666666666666';
+  // Awaitable directly (the confirmed booking), through .session() (the review) and .select() (the sales notice).
+  const bookingQuery = (value: unknown) => Object.assign(Promise.resolve(value), {
+    session: vi.fn().mockResolvedValue(value), select: vi.fn().mockResolvedValue(value),
+  });
+
+  it('lets an admin approve: verified by the admin, receipt issued, notices name the admin, both queues refresh', async () => {
+    const attempt = payment(); const appointment = booking({ ocularFeeStatus: 'proof_submitted', salesStaffId: salesId });
+    db.paymentById.mockReturnValue(query(attempt)); db.appointment.mockImplementation(() => bookingQuery(appointment));
+
+    const result = await reviewGcash(paymentId, adminId, [Role.ADMIN], 'paid', undefined, 'signatures/admin.png');
+
+    expect(result.paymentStatus).toBe('paid');
+    expect(result.verifiedBy?.toString()).toBe(adminId);
+    expect(result.cashierSignatureKey).toBe('signatures/admin.png');
+    expect(result.evidenceTrail.at(-1)).toMatchObject({ note: 'Approved by admin' });
+    expect(appointment).toMatchObject({ ocularFeePaid: true, paymentStatus: 'paid', bookingStatus: 'confirmed' });
+    expect(String(appointment.ocularFeeVerifiedBy)).toBe(adminId);
+    expect(db.receipt).toHaveBeenCalledWith(attempt);
+    expect(createAndSendNotification).toHaveBeenCalledWith(customerId, NotificationCategory.PAYMENT, 'Payment Approved',
+      'Your payment is paid and has been approved by the admin.', `/appointments/${bookingId}/pay-ocular-fee`);
+    expect(createAndSendNotification).toHaveBeenCalledWith(salesId, NotificationCategory.PAYMENT, 'Customer GCash Payment Approved',
+      'The customer\'s GCash payment for the ocular fee for RMV-APPT-101 was approved by the admin.', `/appointments/${bookingId}`);
+    expect(emitPaymentsQueueUpdated).toHaveBeenCalledWith({ type: 'gcash_reviewed', paymentId });
+  });
+
+  it('lets an admin reject with a reason, and the customer can send a corrected payment', async () => {
+    const attempt = payment(); const appointment = booking({ ocularFeeStatus: 'proof_submitted', salesStaffId: salesId });
+    db.paymentById.mockReturnValue(query(attempt)); db.appointment.mockImplementation(() => bookingQuery(appointment));
+
+    const rejected = await reviewGcash(paymentId, adminId, [Role.ADMIN], 'rejected', 'Incorrect amount');
+
+    expect(rejected).toMatchObject({ paymentStatus: 'rejected', rejectionReason: 'Incorrect amount' });
+    expect(rejected.rejectedBy?.toString()).toBe(adminId);
+    expect(rejected.verifiedBy).toBeUndefined();
+    expect(appointment).toMatchObject({ ocularFeePaid: false, paymentStatus: 'rejected', bookingStatus: 'pending_payment', ocularFeeStatus: 'declined' });
+    expect(db.receipt).not.toHaveBeenCalled();
+    expect(emitPaymentsQueueUpdated).toHaveBeenCalledWith({ type: 'gcash_reviewed', paymentId });
+  });
+
+  it('keeps "approved by the cashier" when a cashier approves', async () => {
+    const attempt = payment(); const appointment = booking({ ocularFeeStatus: 'proof_submitted', salesStaffId: salesId });
+    db.paymentById.mockReturnValue(query(attempt)); db.appointment.mockImplementation(() => bookingQuery(appointment));
+
+    const result = await reviewGcash(paymentId, cashierId, [Role.CASHIER], 'paid', undefined, 'signatures/cashier.png');
+
+    expect(result.evidenceTrail.at(-1)).toMatchObject({ note: 'Approved by cashier' });
+    expect(createAndSendNotification).toHaveBeenCalledWith(customerId, NotificationCategory.PAYMENT, 'Payment Approved',
+      'Your payment is paid and has been approved by the cashier.', expect.any(String));
+  });
+
+  it('lets an admin record walk-in cash at the office', async () => {
+    const appointment = booking({ ocularFeeStatus: 'pending', paymentStatus: 'unpaid' });
+    const cashAttempt = payment({ method: PaymentMethod.CASH, paymentStatus: 'unpaid', amountPaid: 0 });
+    db.appointment.mockImplementation(() => awaitableQuery(appointment));
+    db.findOne.mockResolvedValueOnce(null).mockResolvedValueOnce(cashAttempt);
+    db.paymentById.mockReturnValue(query(cashAttempt));
+
+    await recordBookingCash(bookingId, adminId, [Role.ADMIN]);
+
+    expect(cashAttempt.paymentStatus).toBe('paid');
+    expect(cashAttempt.verifiedBy?.toString()).toBe(adminId);
+    expect(appointment.ocularFeePaid).toBe(true);
+    expect(db.receipt).toHaveBeenCalledWith(cashAttempt);
+  });
+
+  it('tells cashiers and admins about a new GCash payment in the same request', async () => {
+    db.appointment.mockReturnValue(query(booking()));
+
+    await submitGcash(submission, customerId);
+
+    expect(emitPaymentsQueueUpdated).toHaveBeenCalledWith({ type: 'gcash_submitted', paymentId });
   });
 });
 

@@ -93,7 +93,8 @@ export async function recordCashCollection(
     NotificationCategory.PAYMENT,
     'Cash Collection Recorded',
     `Sales staff collected ${formatCurrency(input.amountCollected)} for appointment.`,
-    `/cash/${collection._id}`,
+    // Cash Flow → To Receive (there is no /cash/:id page; that link opened Not Found until 2026-11-30).
+    '/cash?status=collected',
   );
   emitCashCollectionsChanged(salesStaffId);
 
@@ -153,7 +154,8 @@ export async function receiveCash(
       NotificationCategory.SYSTEM,
       'Cash Discrepancy',
       `Discrepancy of ${formatCurrency(Math.abs(difference))} detected. Collected: ${formatCurrency(collection.amountCollected)}, Received: ${formatCurrency(input.amountReceived)}`,
-      `/cash/discrepancies/${discrepancy._id}`,
+      // Cash Flow → Discrepancies to review (there is no /cash/discrepancies/:id page; Not Found until 2026-11-30).
+      '/cash?discrepancy=unresolved',
     );
     // The sales staff who handed over the cash learns about the difference too.
     await createAndSendNotification(

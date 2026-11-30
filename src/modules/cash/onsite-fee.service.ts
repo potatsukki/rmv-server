@@ -8,7 +8,7 @@ import {
   PaymentMethod, PaymentStageStatus, Role,
 } from '../../utils/constants.js';
 import { formatCurrency } from '../../utils/helpers.js';
-import { emitRoleEvent, emitUserEvent, notifyRoleExcept, notifyUsers } from '../notifications/socket.service.js';
+import { emitPaymentsQueueUpdated, emitRoleEvent, emitUserEvent, notifyRoleExcept, notifyUsers } from '../notifications/socket.service.js';
 import { issueGcashReceipt } from '../payments/payments.service.js';
 import { issueFeeReceipt, recordDesignFeePayment } from '../projects/design-fee.service.js';
 import type { ICashCollection } from '../../models/CashCollection.js';
@@ -201,7 +201,7 @@ export async function collectOcularFeeOnSite(
     '/cash',
     salesStaffId,
   );
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', { type: 'onsite_cash_collected', paymentId: payment._id.toString() });
+  emitPaymentsQueueUpdated({ type: 'onsite_cash_collected', paymentId: payment._id.toString() });
   emitUserEvent(appointment.customerId.toString(), 'payments:queue-updated', { type: 'payment_reviewed', paymentId: payment._id.toString() });
   emitCashCollectionsChanged(salesStaffId);
 

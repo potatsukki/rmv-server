@@ -7,7 +7,7 @@ import {
   AuditAction, NotificationCategory, PaymentMethod, PaymentStageStatus, Role,
 } from '../../utils/constants.js';
 import { formatCurrency } from '../../utils/helpers.js';
-import { createAndSendNotification, notifyRole, emitRoleEvent } from '../notifications/socket.service.js';
+import { createAndSendNotification, notifyRole, emitPaymentsQueueUpdated } from '../notifications/socket.service.js';
 import { sendPaymentVerifiedEmail } from '../notifications/email.service.js';
 import { getFeePolicyConfig, type OcularFeeOnProceed } from '../config/config.service.js';
 import { generateAndUploadReceipt, generateNextReceiptNumber } from '../payments/payments.service.js';
@@ -156,7 +156,7 @@ async function issueVerifiedFeePayment(args: {
       projectId: project._id.toString(),
     }, receipt.buffer.length > 0 ? receipt.buffer : undefined);
   }
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', {
+  emitPaymentsQueueUpdated({
     type: `${args.auditType}_recorded`,
     paymentId: payment._id.toString(),
     projectId: project._id.toString(),
