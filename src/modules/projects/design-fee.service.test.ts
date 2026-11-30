@@ -50,6 +50,7 @@ vi.mock('../notifications/socket.service.js', () => ({
   createAndSendNotification: mocks.notify,
   notifyRole: mocks.notifyRole,
   emitRoleEvent: vi.fn(),
+  emitPaymentsQueueUpdated: vi.fn(),
 }));
 vi.mock('../notifications/email.service.js', () => ({ sendPaymentVerifiedEmail: mocks.sendEmail }));
 vi.mock('../config/config.service.js', () => ({ getFeePolicyConfig: mocks.feePolicy }));

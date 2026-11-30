@@ -23,7 +23,9 @@ const {
   mockUserFindById,
   mockAssertCustomerScheduleFree,
   mockGetCustomerBookedSlots,
+  mockRecordBookingCash,
 } = vi.hoisted(() => ({
+  mockRecordBookingCash: vi.fn(),
   // The customer overlap rule has its own tests (customer-schedule-conflict*.test.ts); here it
   // passes unless a test makes it reject.
   mockAssertCustomerScheduleFree: vi.fn(),
@@ -115,11 +117,15 @@ vi.mock('../notifications/socket.service.js', () => ({
   createAndSendNotification: vi.fn(),
   notifyRole: mockNotifyRole,
   emitRoleEvent: vi.fn(),
+  emitPaymentsQueueUpdated: vi.fn(),
   notifyBookingAgentAppointmentSuccessful: mockNotifyBookingAgent,
   notifyBookingAgents: vi.fn(),
   notifyRoleExcept: vi.fn(),
   notifyUsers: vi.fn(),
 }));
+
+// recordOcularFee loads this lazily for cash at the office.
+vi.mock('../payments/gcash.service.js', () => ({ recordBookingCash: mockRecordBookingCash }));
 
 vi.mock('../notifications/email.service.js', () => ({
   sendAppointmentConfirmedEmail: vi.fn(), sendAppointmentRequestedEmail: vi.fn(),
@@ -164,8 +170,9 @@ import {
   listPendingOcularFees,
   processAutomaticConsultationNoShows,
   AUTO_NO_SHOW_NOTE,
+  recordOcularFee,
 } from './appointments.service.js';
-import { createAndSendNotification, notifyBookingAgents, notifyUsers } from '../notifications/socket.service.js';
+import { createAndSendNotification, emitPaymentsQueueUpdated, notifyBookingAgents, notifyUsers } from '../notifications/socket.service.js';
 import {
   AppointmentAttendanceStatus,
   AppointmentStatus,
@@ -1673,6 +1680,8 @@ describe('ocular fee paid through PayMongo QR Ph', () => {
       expect.stringContaining('APT-20261022-0003'),
       '/payments?tab=ocular-fees',
     );
+    // Cashiers and admins both work this queue (2026-11-30), so both screens refresh.
+    expect(emitPaymentsQueueUpdated).toHaveBeenCalledWith({ type: 'ocular_fee_qrph_paid', appointmentId: 'appointment-1' });
   });
 
   it('does nothing when the payment is already waiting for the cashier', async () => {
@@ -1683,6 +1692,22 @@ describe('ocular fee paid through PayMongo QR Ph', () => {
 
     expect(appointment.save).not.toHaveBeenCalled();
     expect(mockNotifyRole).not.toHaveBeenCalled();
+  });
+
+  it('lets an admin record cash received at the office, like a cashier (QA 2026-11-30)', async () => {
+    const appointment = createAppointment({ type: AppointmentType.OCULAR, ocularFee: 4660, ocularFeeStatus: 'pending', paymentStatus: 'unpaid' });
+    mockAppointmentFindById.mockResolvedValueOnce(appointment).mockResolvedValueOnce(appointment);
+
+    await recordOcularFee('appointment-1', { paymentMethod: 'cash' } as never, 'admin-1', [Role.ADMIN]);
+
+    expect(mockRecordBookingCash).toHaveBeenCalledWith('appointment-1', 'admin-1', [Role.ADMIN]);
+  });
+
+  it.each([[Role.SALES_STAFF], [Role.APPOINTMENT_AGENT]])('still refuses %s on a booking with a payment status', async (role) => {
+    mockAppointmentFindById.mockResolvedValueOnce(createAppointment({ type: AppointmentType.OCULAR, ocularFee: 4660, paymentStatus: 'unpaid' }));
+
+    await expect(recordOcularFee('appointment-1', { paymentMethod: 'cash' } as never, 'user-1', [role])).rejects.toThrow('Only a cashier or admin can record this cash payment');
+    expect(mockRecordBookingCash).not.toHaveBeenCalled();
   });
 
   it('lists every unpaid ocular booking that has a fee in the cashier queue', async () => {

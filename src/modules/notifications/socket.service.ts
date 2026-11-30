@@ -265,6 +265,16 @@ export function emitRoleEvent(
 }
 
 /**
+ * Cashiers and admins both work the payment queues (Cashier Queue, Ocular Fees, Project Fees;
+ * the Admin is the backup cashier since 2026-11-30), so every queue change reaches both screens.
+ * One emit to both rooms: a user in both rooms gets it once.
+ */
+export function emitPaymentsQueueUpdated(payload: Record<string, unknown>): void {
+  if (!io) return;
+  io.to([`role:${Role.CASHIER}`, `role:${Role.ADMIN}`]).emit('payments:queue-updated', payload);
+}
+
+/**
  * Notify all active users in the system.
  * Used for high-priority broadcast like scheduled maintenance.
  */

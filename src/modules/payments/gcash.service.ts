@@ -6,7 +6,7 @@ import { AppointmentStatus, AppointmentType, PaymentMethod, PaymentStageStatus, 
 import { getConfigValue } from '../config/config.service.js';
 import { validatePaymentImage } from '../uploads/upload.service.js';
 import { assertBookingReadyForGcashApproval, completePaidOcularBooking } from '../appointments/appointments.service.js';
-import { createAndSendNotification, notifyRole, emitRoleEvent, emitUserEvent } from '../notifications/socket.service.js';
+import { createAndSendNotification, notifyRole, emitPaymentsQueueUpdated, emitUserEvent } from '../notifications/socket.service.js';
 import { issueGcashReceipt } from './payments.service.js';
 import { handleInitialFabricationPaymentVerified, notifyFabricationTeamPaymentVerified } from '../projects/fabrication-start.js';
 import { completeDesignFeeOnlinePayment, DESIGN_FEE_STAGE_PREFIX } from '../projects/design-fee.service.js';
@@ -155,7 +155,7 @@ export async function submitGcash(input: SubmitGcashInput, customerId: string) {
   const duplicate = payment!.duplicateReference;
   await notifyRole(Role.CASHIER, NotificationCategory.PAYMENT, duplicate ? 'Duplicate GCash Reference Flagged' : 'GCash Payment Submitted',
     duplicate ? 'A rejected GCash attempt used a duplicate reference. Review the flagged payment history.' : 'A GCash payment is waiting for verification.', '/payments?tab=cashier-queue');
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', { type: duplicate ? 'gcash_duplicate_rejected' : 'gcash_submitted', paymentId: payment!._id.toString() });
+  emitPaymentsQueueUpdated({ type: duplicate ? 'gcash_duplicate_rejected' : 'gcash_submitted', paymentId: payment!._id.toString() });
   if (duplicate) throw AppError.conflict(DUPLICATE_REFERENCE_MESSAGE);
   return payment!;
 }
@@ -219,8 +219,10 @@ export async function recordBookingCash(bookingId: string, cashierId: string, ro
 }
 
 export async function reviewGcash(paymentId: string, cashierId: string, roles: Role[], decision: 'paid' | 'rejected', reason?: string, signatureKey?: string, recordCash = false) {
-  if (!roles.includes(Role.CASHIER)) throw AppError.forbidden('Only a cashier can verify GCash payments');
+  // The Admin is the backup cashier (QA 2026-11-30): same review, recorded under the admin's name.
+  if (!roles.some((role) => role === Role.CASHIER || role === Role.ADMIN)) throw AppError.forbidden('Only a cashier or admin can verify GCash payments');
   if (decision === 'rejected' && !reason?.trim()) throw AppError.badRequest('A rejection reason is required');
+  const reviewer = roles.includes(Role.CASHIER) ? 'cashier' : 'admin';
   let reviewed: IPayment | undefined;
   let bookingConfirmedNow = false;
   await mongoose.connection.transaction(async (session) => {
@@ -260,7 +262,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
     }
     payment.evidenceTrail.push({ version: payment.evidenceTrail.length + 1, source: 'cashier_gcash_review', status: payment.status,
       method: payment.method, amountPaid: payment.amountPaid, proofKey: payment.proofKey, referenceNumber: payment.referenceNumber,
-      actorId: new mongoose.Types.ObjectId(cashierId), capturedAt: now, note: reason?.trim() || 'Approved by cashier' });
+      actorId: new mongoose.Types.ObjectId(cashierId), capturedAt: now, note: reason?.trim() || `Approved by ${reviewer}` });
     if (scope.booking) {
       scope.booking.ocularFeePaid = decision === 'paid';
       scope.booking.ocularFeeStatus = decision === 'paid' ? 'verified' : 'declined';
@@ -299,7 +301,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
   });
   reviewed!.$session(null);
   emitUserEvent(reviewed!.customerId!.toString(), 'payments:queue-updated', { type: 'payment_reviewed', paymentId });
-  emitRoleEvent(Role.CASHIER, 'payments:queue-updated', { type: 'gcash_reviewed', paymentId });
+  emitPaymentsQueueUpdated({ type: 'gcash_reviewed', paymentId });
   if (decision === 'paid') {
     const isDesignFee = Boolean(reviewed!.stageId?.startsWith(DESIGN_FEE_STAGE_PREFIX));
     // Realtime (2026-11-28): a project stage starts fabrication and tells the fabrication team as
@@ -323,7 +325,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
   }
   await createAndSendNotification(reviewed!.customerId!, NotificationCategory.PAYMENT,
     decision === 'paid' ? 'Payment Approved' : 'Payment Verification Failed',
-    decision === 'paid' ? 'Your payment is paid and has been approved by the cashier.' : `Reason: ${reason!.trim()}`,
+    decision === 'paid' ? `Your payment is paid and has been approved by the ${reviewer}.` : `Reason: ${reason!.trim()}`,
     reviewed!.bookingId ? `/appointments/${reviewed!.bookingId}/pay-ocular-fee` : `/projects/${reviewed!.projectId}/payments`);
   // The sales staff handling the booking or project hears about the review as well. A failed
   // notice never undoes the cashier's decision.
@@ -339,7 +341,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
       await createAndSendNotification(ownerSalesStaffId, NotificationCategory.PAYMENT,
         decision === 'paid' ? 'Customer GCash Payment Approved' : 'Customer GCash Payment Rejected',
         decision === 'paid'
-          ? `The customer's GCash payment for ${what} was approved by the cashier.`
+          ? `The customer's GCash payment for ${what} was approved by the ${reviewer}.`
           : `The customer's GCash payment for ${what} was rejected. Reason: ${reason!.trim()}`,
         reviewed!.bookingId ? `/appointments/${reviewed!.bookingId}` : `/projects/${reviewed!.projectId}/payments`);
     }
