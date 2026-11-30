@@ -202,16 +202,20 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     await expect(updateFabricationAssistants(p3, { fabricationAssistantIds: [] }, ana)).rejects.toMatchObject({ statusCode: 403 });
     expect((await Project.findById(p3))?.fabricationAssistantIds.map(String)).toEqual([ana]);
 
-    // The engineer's own pick follows the same rule: Ben is still at Welding, and Ana now assists
-    // PRJ-3, which is still in the workshop.
+    // The engineer's assistants follow the same rule: Ben is still at Welding, and Ana now assists
+    // PRJ-3, which is still in the workshop. Only the lead of a project not started yet may be busy:
+    // that is a reservation, and the project waits for him (QA 2026-11-30).
     const dee = await fabricator('dee');
     const { id: p4 } = await waitingForTeam('PRJ-2026-00004', new Date('2026-11-25T02:00:00Z'));
-    await expect(assignFabricationStaff(p4, { fabricationLeadId: ben, fabricationAssistantIds: [] }, engineerId))
+    await expect(assignFabricationStaff(p4, { fabricationLeadId: dee, fabricationAssistantIds: [ben] }, engineerId))
       .rejects.toThrow('still on PRJ-2026-00002 (Lead)');
-    await expect(assignFabricationStaff(p4, { fabricationLeadId: ana, fabricationAssistantIds: [] }, engineerId))
+    await expect(assignFabricationStaff(p4, { fabricationLeadId: dee, fabricationAssistantIds: [ana] }, engineerId))
       .rejects.toThrow('still on PRJ-2026-00003 (Assistant)');
-    const manual = await assignFabricationStaff(p4, { fabricationLeadId: dee, fabricationAssistantIds: [] }, engineerId);
+    const reserved = await assignFabricationStaff(p4, { fabricationLeadId: ben, fabricationAssistantIds: [] }, engineerId);
+    expect(reserved.status).toBe(ProjectStatus.PAYMENT_PENDING);
+    const manual = await assignFabricationStaff(p4, { fabricationLeadId: dee, fabricationAssistantIds: [], expectedLeadId: ben, expectedAssistantIds: [] }, engineerId);
     expect(manual.fabricationAutoAssignedAt).toBeNull();
+    expect(manual.status).toBe(ProjectStatus.FABRICATION); // Dee is free: it starts at once
   });
 
   // ── QA 2026-11-28: no overlap, no double assign, realtime ──
@@ -221,7 +225,7 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
   /** Project numbers this person leads or assists that are still in the workshop (not yet all at Quality Check). */
   const workshopProjectsOf = async (staffId: string) => {
     const active = await Project.find({
-      status: { $in: [ProjectStatus.PAYMENT_PENDING, ProjectStatus.FABRICATION] },
+      status: ProjectStatus.FABRICATION, // a reservation (payment pending) is not workshop work
       $or: [{ fabricationLeadId: staffId }, { fabricationAssistantIds: staffId }],
     }).lean();
     const progress = await fabricationTrackProgress(active);

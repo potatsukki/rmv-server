@@ -13,6 +13,13 @@ const TZ = 'Asia/Manila';
 export const ACTIVE_FABRICATION_STATUSES = [ProjectStatus.PAYMENT_PENDING, ProjectStatus.FABRICATION];
 
 /**
+ * Statuses that put a team in the workshop, i.e. make its people busy: fabrication only (QA
+ * 2026-11-30). A team chosen before the start (payment pending) is a reservation: it makes nobody
+ * busy, and the project starts once it is paid and its lead is free (`reconcileFabricationStart`).
+ */
+export const WORKSHOP_STATUSES = [ProjectStatus.FABRICATION];
+
+/**
  * Quality Check is the last workshop stage (on-site: QC → Installation → Done; shop: QC → Ready
  * for Delivery → Done). Once every part of a project has reached it, the project is "near
  * completion" and its fabricators can take the next project (panel note 2026-11-27). It is the
@@ -133,8 +140,8 @@ export interface WorkshopConflict {
 }
 
 /**
- * Who of `staffIds` leads or assists ANOTHER project still in the workshop (payment pending, or in
- * fabrication with a part not yet at Quality Check). Delivery crew duty does not count.
+ * Who of `staffIds` leads or assists ANOTHER project still in the workshop (in fabrication with a
+ * part not yet at Quality Check). A reservation (payment pending) and delivery crew duty do not count.
  */
 export async function findWorkshopConflicts(projectId: string, staffIds: string[]): Promise<WorkshopConflict[]> {
   const ids = [...new Set(staffIds.filter(Boolean).map(String))];
@@ -142,7 +149,7 @@ export async function findWorkshopConflicts(projectId: string, staffIds: string[
 
   const others = await Project.find({
     _id: { $ne: projectId },
-    status: { $in: ACTIVE_FABRICATION_STATUSES },
+    status: { $in: WORKSHOP_STATUSES },
     $or: [{ fabricationLeadId: { $in: ids } }, { fabricationAssistantIds: { $in: ids } }],
   }).select('projectNumber title status deliveryType fabricationLeadId fabricationAssistantIds').lean();
   if (!others.length) return [];

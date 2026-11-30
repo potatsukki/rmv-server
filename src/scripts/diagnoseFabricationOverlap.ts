@@ -11,6 +11,8 @@
  *
  * For information only:
  * - paid projects waiting for a fabricator;
+ * - reserved teams (QA 2026-11-30: a lead chosen before the start): paid ones waiting for their
+ *   busy lead, and unpaid ones (these make nobody busy);
  * - workshop projects whose lead is inactive, On Leave or Unavailable.
  *
  * Only reads; it never writes to the database.
@@ -18,9 +20,10 @@
 import mongoose from 'mongoose';
 import { connectDB } from '../config/database.js';
 import { Project, User } from '../models/index.js';
-import { StaffAvailabilityStatus } from '../utils/constants.js';
+import { ProjectStatus, StaffAvailabilityStatus } from '../utils/constants.js';
 import { listProjectsWaitingForFabricator } from '../modules/projects/fabrication-auto-assign.js';
-import { ACTIVE_FABRICATION_STATUSES } from '../modules/projects/fabrication-scheduling.js';
+import { ACTIVE_FABRICATION_STATUSES, findWorkshopConflicts } from '../modules/projects/fabrication-scheduling.js';
+import { paidProjectIds } from '../modules/projects/fabrication-start.js';
 import { findFabricationTeamProblems } from '../modules/projects/fabrication-team-audit.js';
 
 async function diagnoseFabricationOverlap() {
@@ -47,6 +50,24 @@ async function diagnoseFabricationOverlap() {
   const waiting = await listProjectsWaitingForFabricator();
   console.log(`\nInfo: ${waiting.length} paid project(s) waiting for a fabricator${waiting.length
     ? `: ${waiting.map((project) => project.projectNumber ?? String(project._id)).join(', ')}` : ''}.`);
+
+  // Reserved teams: a lead chosen before the start. Unpaid ones make nobody busy; a paid one waits
+  // for its lead and starts when the lead's workshop project reaches Quality Check.
+  const reserved = await Project.find({ status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: { $ne: null } })
+    .select('projectNumber fabricationLeadId').lean();
+  const paid = await paidProjectIds(reserved.map((project) => project._id));
+  const reservedLeads = new Map((await User.find({ _id: { $in: reserved.map((project) => String(project.fabricationLeadId)) } })
+    .select('firstName lastName').lean()).map((lead) => [String(lead._id), `${lead.firstName ?? ''} ${lead.lastName ?? ''}`.trim()]));
+  const unpaid = reserved.filter((project) => !paid.has(String(project._id)));
+  console.log(`Info: ${unpaid.length} team(s) reserved before payment (not counted as busy)${unpaid.length
+    ? `: ${unpaid.map((project) => `${project.projectNumber ?? String(project._id)} (lead ${reservedLeads.get(String(project.fabricationLeadId)) || 'unknown'})`).join(', ')}` : ''}.`);
+  for (const project of reserved.filter((item) => paid.has(String(item._id)))) {
+    const leadId = String(project.fabricationLeadId);
+    const [blocking] = await findWorkshopConflicts(String(project._id), [leadId]);
+    console.log(`Info: ${project.projectNumber ?? String(project._id)} is paid and waits for its lead ${reservedLeads.get(leadId) || leadId}${blocking
+      ? `, who is on ${blocking.projectNumber ?? blocking.projectId} until it reaches Quality Check.`
+      : ', who is free now: it starts on the next minute sweep.'}`);
+  }
 
   const active = await Project.find({ status: { $in: ACTIVE_FABRICATION_STATUSES }, fabricationLeadId: { $ne: null } })
     .select('projectNumber fabricationLeadId').lean();

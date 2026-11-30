@@ -68,9 +68,11 @@ import {
 } from './project-stage.js';
 import { getProjectPaymentDue, NO_PAYMENT_DUE, type ProjectPaymentDue } from '../payments/payment-due.js';
 import { applyTargetFinishDate } from './target-finish.js';
-import { enterPaymentPending, handleInitialFabricationPaymentVerified, reconcileFabricationStart } from './fabrication-start.js';
 import {
-  ACTIVE_FABRICATION_STATUSES, assertDeliveryCrewFree, assertDeliveryDateAllowed, assertFabricatorsFree,
+  enterPaymentPending, handleInitialFabricationPaymentVerified, paidProjectIds, paidReservations, reconcileFabricationStart,
+} from './fabrication-start.js';
+import {
+  ACTIVE_FABRICATION_STATUSES, WORKSHOP_STATUSES, assertDeliveryCrewFree, assertDeliveryDateAllowed, assertFabricatorsFree,
   deliveryDateUnlockStage, fabricationTrackProgress, isDeliveryDateUnlocked, lockFabricators, manilaToday, readableDay,
 } from './fabrication-scheduling.js';
 import { emitFabricationTeamChanged } from './fabrication-realtime.js';
@@ -2300,13 +2302,14 @@ async function assignFabricationStaffLocked(
     }
   }
 
-  // One project in the workshop at a time for each lead and assistant. Only the people joining
-  // need a free slot: the current team is already on this project, unless the project enters the
-  // workshop with this save (then everyone is checked).
-  const alreadyInWorkshop = ACTIVE_FABRICATION_STATUSES.includes(project.status);
-  const joining = [leadId, ...assistantIds].filter((id) => !alreadyInWorkshop || !current.members.has(id));
-  await lockFabricators(locks, joining, actorId);
-  await assertFabricatorsFree(projectId, joining);
+  // One project in the workshop at a time for each lead and assistant; only the people joining need
+  // a free slot. A project not started yet is a reservation (QA 2026-11-30, "isusunod siya pag bayad
+  // na"): its lead may still be busy elsewhere; the project waits for him and starts once it is paid
+  // and he is free (`reconcileFabricationStart`, below). Assistants joining must be free either way.
+  const started = WORKSHOP_STATUSES.includes(project.status);
+  const joining = [leadId, ...assistantIds].filter((id) => !current.members.has(id));
+  await lockFabricators(locks, started ? joining : [leadId, ...joining], actorId);
+  await assertFabricatorsFree(projectId, started ? joining : joining.filter((id) => id !== leadId));
 
   // Saved only if nobody changed the team since it was read (the system's auto-assign included).
   // A person chose this team, so it is no longer the system's pick.
@@ -2322,6 +2325,7 @@ async function assignFabricationStaffLocked(
     assistantIds,
     previousLeadId: current.leadId,
     previousAssistantIds: current.assistantIds,
+    locks,
     ip,
     ua,
   });
@@ -2423,18 +2427,26 @@ async function finishFabricationTeamAssignment(
     previousLeadId?: string | null;
     previousAssistantIds?: string[];
     automatic?: FabricationAutoAssignReason & { leadName: string };
+    /** The fabricator locks this save holds; the start below reuses them. */
+    locks?: SalesDayLocks;
     ip?: string;
     ua?: string;
   },
 ) {
   if ([ProjectStatus.BLUEPRINT, ProjectStatus.APPROVED].includes(project.status)) await enterPaymentPending(project);
 
-  const { project: refreshed } = await reconcileFabricationStart(project._id);
-  if (refreshed) {
-    project.status = refreshed.status;
-    project.estimatedCompletionDate = refreshed.estimatedCompletionDate;
+  // Starts now only when paid and the lead is free; otherwise the team is a reservation.
+  const start = await reconcileFabricationStart(project._id, { locks: options.locks });
+  if (start.project) {
+    project.status = start.project.status;
+    project.estimatedCompletionDate = start.project.estimatedCompletionDate;
+    // Assistants still busy elsewhere came off the team at the start.
+    if (start.droppedAssistants?.length) project.fabricationAssistantIds = start.project.fabricationAssistantIds;
   }
   const fabricationUpdatesUnlocked = project.status === ProjectStatus.FABRICATION;
+  const waitingForText = start.waitingFor
+    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} reaches Quality Check.`
+    : null;
 
   try {
     await seedFabricationItems(project._id.toString());
@@ -2452,6 +2464,7 @@ async function finishFabricationTeamAssignment(
       fabricationLeadId: options.leadId,
       assistantIds: options.assistantIds,
       fabricationUpdatesUnlocked,
+      ...(start.waitingFor ? { waitingForProjectNumber: start.waitingFor.projectNumber } : {}),
       ...(automatic ? {
         automatic: true,
         reason: automatic.kind,
@@ -2470,7 +2483,7 @@ async function finishFabricationTeamAssignment(
   const projectLabel = `${project.projectNumber ? `${project.projectNumber} ` : ''}"${project.title}"`;
   const updatesText = fabricationUpdatesUnlocked
     ? 'Fabrication updates are now available.'
-    : 'Fabrication updates will unlock after the required customer downpayment or full payment is verified.';
+    : waitingForText ?? 'Fabrication updates will unlock after the required customer downpayment or full payment is verified.';
 
   // Notify fabrication staff. A lead who stays on the team is not "assigned" again.
   const previousLeadId = options.previousLeadId ?? null;
@@ -2547,7 +2560,9 @@ async function finishFabricationTeamAssignment(
     fabricationUpdatesUnlocked ? 'Fabrication Started' : 'Fabrication Team Assigned',
     fabricationUpdatesUnlocked
       ? `The fabrication team has been assigned for "${project.title}". Fabrication can now begin.`
-      : `The fabrication team has been assigned for "${project.title}". Work updates will begin after your required downpayment or full payment is verified.`,
+      : start.waitingFor
+        ? `The fabrication team has been assigned for "${project.title}". Work starts as soon as your fabricator finishes their current project.`
+        : `The fabrication team has been assigned for "${project.title}". Work updates will begin after your required downpayment or full payment is verified.`,
     link,
   );
 
@@ -2583,6 +2598,8 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
     } catch {
       return null;
     }
+    // A paid reservation waiting for this fabricator is their next project ("isusunod siya").
+    if ((await paidReservations([leadId])).length) return null;
 
     const project = await Project.findOneAndUpdate(
       { _id: projectId, status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: null },
@@ -2591,7 +2608,7 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
     );
     if (!project) return null;
     const leadName = `${lead.firstName ?? ''} ${lead.lastName ?? ''}`.trim() || 'A fabricator';
-    return finishFabricationTeamAssignment(project, { leadId, assistantIds: [], automatic: { ...reason, leadName } });
+    return finishFabricationTeamAssignment(project, { leadId, assistantIds: [], automatic: { ...reason, leadName }, locks });
   });
 }
 
@@ -2705,7 +2722,8 @@ async function updateFabricationAssistantsLocked(
 
 // ── Fabrication staff workload (shown while the engineer picks a team or a delivery crew) ──
 
-const FABRICATION_WORKLOAD_STATUSES = ACTIVE_FABRICATION_STATUSES;
+// Only projects in the workshop count as load; a reservation (payment pending) is listed apart.
+const FABRICATION_WORKLOAD_STATUSES = WORKSHOP_STATUSES;
 
 export type FabricationWorkloadStatus = 'available' | 'busy' | 'on_leave' | 'unavailable';
 export type FabricationWorkloadRole = 'lead' | 'assistant' | 'delivery_crew';
@@ -2738,6 +2756,17 @@ export async function listFabricationStaffWorkload() {
       .sort({ createdAt: 1 })
       .lean()
     : [];
+  // Teams chosen before the start (QA 2026-11-30): not load, but each paid one is its lead's next project.
+  const reservations = staffIds.length
+    ? await Project.find({
+      status: ProjectStatus.PAYMENT_PENDING,
+      $or: [{ fabricationLeadId: { $in: staffIds } }, { fabricationAssistantIds: { $in: staffIds } }],
+    })
+      .select('projectNumber title fabricationLeadId fabricationAssistantIds')
+      .sort({ createdAt: 1 })
+      .lean()
+    : [];
+  const paidReservationIds = await paidProjectIds(reservations.map((project) => project._id));
 
   // Stage of each active project's slowest part, and whether all of it reached Quality Check.
   const progressByProject = await fabricationTrackProgress(projects);
@@ -2782,6 +2811,19 @@ export async function listFabricationStaffWorkload() {
         ? 'unavailable'
         : activeProjects.length > 0 ? 'busy' : 'available';
 
+    const reservedProjects = reservations.flatMap((project) => {
+      const role = project.fabricationLeadId && String(project.fabricationLeadId) === memberId
+        ? 'lead' as const
+        : includesMember(project.fabricationAssistantIds) ? 'assistant' as const : null;
+      return role ? [{
+        _id: project._id.toString(),
+        projectNumber: project.projectNumber,
+        title: project.title,
+        role,
+        paid: paidReservationIds.has(project._id.toString()),
+      }] : [];
+    });
+
     // Upcoming delivery days, so the crew picker can show who is already out on a date.
     const today = manilaToday();
     const deliveryDates = projects
@@ -2806,6 +2848,9 @@ export async function listFabricationStaffWorkload() {
       lowestProgressPercent: lowestProgress,
       hasTeamProject: teamProjects.length > 0,
       teamStatus,
+      reservedProjects,
+      /** A paid project reserved for them as lead waits: it is their next project, not the queue's. */
+      hasPaidReservation: reservedProjects.some((project) => project.paid && project.role === 'lead'),
     };
   });
 

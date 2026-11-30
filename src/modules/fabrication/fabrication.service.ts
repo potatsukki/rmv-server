@@ -16,7 +16,7 @@ import { getPaymentActivationConfig } from '../config/config.service.js';
 import { formatCurrency } from '../../utils/helpers.js';
 import { logger } from '../../utils/logger.js';
 import { assertFabricatorProjectAccess, isAssignedFabricationMember, usesFabricationProjectScope } from '../projects/projects.list-policy.js';
-import { hasRequiredInitialFabricationPayment, reconcileFabricationStart } from '../projects/fabrication-start.js';
+import { announceReservedProjectStart, hasRequiredInitialFabricationPayment, reconcileFabricationStart } from '../projects/fabrication-start.js';
 import { assertProjectStaysOutOfWorkshop, stageIsNearCompletion } from '../projects/fabrication-scheduling.js';
 import { emitFabricationTeamChanged } from '../projects/fabrication-realtime.js';
 import { withSalesDayLocks } from '../appointments/sales-day-lock.js';
@@ -126,10 +126,14 @@ export async function createFabricationUpdate(
     if (!projectItem) throw AppError.notFound('Project item not found');
   }
 
+  let waitingFor: { projectNumber?: string; title?: string } | undefined;
   if (project.status === ProjectStatus.PAYMENT_PENDING && project.fabricationLeadId) {
-    // A normal update can resume a paid project stranded before the phase transition.
-    const { project: refreshed } = await reconcileFabricationStart(input.projectId);
-    project = refreshed ?? project;
+    // A normal update can resume a paid project stranded before the phase transition, or start a
+    // paid reservation whose lead is free now (QA 2026-11-30); a busy lead keeps it waiting.
+    const start = await reconcileFabricationStart(input.projectId);
+    project = start.project ?? project;
+    waitingFor = start.waitingFor;
+    if (start.activated && start.project) await announceReservedProjectStart(start.project);
   }
 
   const itemReadyForFabrication = Boolean(
@@ -138,7 +142,9 @@ export async function createFabricationUpdate(
 
   if (project.status !== ProjectStatus.FABRICATION && !itemReadyForFabrication) {
     throw AppError.badRequest(
-      input.projectItemId ? 'This project item is not in fabrication phase' : 'Project is not in fabrication phase',
+      waitingFor
+        ? `This project starts when ${waitingFor.projectNumber || waitingFor.title || 'the lead\'s current project'} reaches Quality Check. Finish that project first.`
+        : input.projectItemId ? 'This project item is not in fabrication phase' : 'Project is not in fabrication phase',
       ErrorCode.FABRICATION_NOT_IN_PHASE,
       { helpPath: '/help/projects-fabrication/fabrication-gates-and-payments#overview' },
     );

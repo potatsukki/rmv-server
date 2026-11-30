@@ -11,6 +11,7 @@ import {
 } from '../../models/index.js';
 import { AppError, ErrorCode } from '../../utils/appError.js';
 import { triggerFabricationAutoAssign } from '../projects/fabrication-auto-assign-trigger.js';
+import { emitFabricationStaffChanged } from '../projects/fabrication-realtime.js';
 import { AppointmentType, AuditAction, Role, StaffAvailabilityStatus, type SlotCode } from '../../utils/constants.js';
 import type {
   CreateUserInput,
@@ -140,6 +141,13 @@ export async function createUser(input: CreateUserInput, adminId: string, ip?: s
     userAgent: ua,
   });
 
+  // Realtime (QA 2026-11-30): a new fabricator takes the first paid project in line at once (not at
+  // the next minute sweep), and every open fabricator picker shows them without a refresh.
+  if (input.roles.includes(Role.FABRICATION_STAFF)) {
+    await triggerFabricationAutoAssign('fabricator_created');
+    emitFabricationStaffChanged();
+  }
+
   return {
     id: user._id,
     email: user.email,
@@ -201,6 +209,7 @@ export async function updateUser(userId: string, input: UpdateUserInput, adminId
     if (taken) throw AppError.conflict('Email already registered', ErrorCode.DUPLICATE_ENTRY);
     user.email = input.email!;
   }
+  const previousRoles = [...user.roles];
   if (input.roles) user.roles = input.roles;
   const nextRoles = input.roles ?? user.roles;
   const targetsInternalRole = hasInternalAvailabilityRole(nextRoles);
@@ -297,6 +306,8 @@ export async function updateUser(userId: string, input: UpdateUserInput, adminId
   const fabricatorCanWork = nextRoles.includes(Role.FABRICATION_STAFF)
     && (input.availabilityStatus === StaffAvailabilityStatus.AVAILABLE || input.isActive === true);
   if (fabricatorCanWork) await triggerFabricationAutoAssign('fabricator_available');
+  // Any change to a fabricator (name, availability, role, active) reloads every open picker.
+  if ([...previousRoles, ...nextRoles].includes(Role.FABRICATION_STAFF)) emitFabricationStaffChanged();
 
   const [session] = await Promise.all([
     getOpenAvailabilitySession(user._id),
@@ -329,6 +340,8 @@ export async function disableUser(userId: string, adminId: string, ip?: string, 
     userAgent: ua,
   });
 
+  if (user.roles.includes(Role.FABRICATION_STAFF)) emitFabricationStaffChanged();
+
   return { message: 'User disabled successfully' };
 }
 
@@ -352,6 +365,12 @@ export async function enableUser(userId: string, adminId: string, ip?: string, u
     ipAddress: ip,
     userAgent: ua,
   });
+
+  // Back at work: may take a waiting paid project (or start their reservation) right away.
+  if (user.roles.includes(Role.FABRICATION_STAFF)) {
+    await triggerFabricationAutoAssign('fabricator_enabled');
+    emitFabricationStaffChanged();
+  }
 
   return { message: 'User enabled successfully' };
 }

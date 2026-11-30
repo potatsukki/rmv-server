@@ -1,6 +1,6 @@
 import { AuditLog, Project, User } from '../../models/index.js';
 import { AuditAction } from '../../utils/constants.js';
-import { ACTIVE_FABRICATION_STATUSES, fabricationTrackProgress } from './fabrication-scheduling.js';
+import { ACTIVE_FABRICATION_STATUSES, WORKSHOP_STATUSES, fabricationTrackProgress } from './fabrication-scheduling.js';
 
 // Read-only checks for the fabrication team rules (QA 2026-11-28: "walang overlap, walang double
 // assign"). Used by `scripts/diagnoseFabricationOverlap.ts` on live data and by the overlap tests.
@@ -37,6 +37,8 @@ export async function findFabricationTeamProblems(): Promise<FabricationTeamProb
     if (new Set(assistants).size !== assistants.length) {
       doubleOnTeam.push({ projectId, projectNumber: project.projectNumber, problem: 'duplicate_assistant' });
     }
+    // A reservation (not started) makes nobody busy; a project at Quality Check frees its team.
+    if (!WORKSHOP_STATUSES.includes(project.status)) continue;
     if (progress.get(projectId)?.nearCompletion) continue; // its team may already take the next project
 
     const members: Array<[string, 'Lead' | 'Assistant']> = [

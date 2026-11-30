@@ -13,7 +13,7 @@ import { visitReportStateMachine, appointmentStateMachine } from '../../utils/st
 import { createAndSendNotification, notifyBookingAgentAppointmentSuccessful, notifyRole } from '../notifications/socket.service.js';
 import { sendOcularAddressNeededEmail, sendOcularFeeDueEmail, sendOcularVisitScheduledEmail } from '../notifications/email.service.js';
 import type { CreateVisitReportInput, UpdateVisitReportInput, ReturnVisitReportInput, ReopenVisitReportInput } from './visit-reports.validation.js';
-import type { Types } from 'mongoose';
+import { Types, type PipelineStage } from 'mongoose';
 import { assertConsultationOcularSchedule, assertOcularWindowFree, resolveOcularVisitData } from '../appointments/appointments.service.js';
 import { withSalesDayLocks, type SalesDayLocks } from '../appointments/sales-day-lock.js';
 import { snapshotConsultationReport } from '../../services/consultation-snapshot.js';
@@ -1602,8 +1602,16 @@ async function listVisitReportsMatching(filter: Record<string, unknown>, query: 
 }
 
 async function buildSalesStaffReportFilter(salesStaffId: string, status?: string) {
-  const { staleIds } = await getCanonicalActiveOcularAppointmentsForSalesStaff(salesStaffId);
   await repairPromotableOcularReportsForSalesStaff(salesStaffId);
+  return readSalesStaffReportFilter(salesStaffId, status);
+}
+
+/**
+ * A Sales Staff's own reports, without stale ocular appointments and drafts of cancelled ones. Only
+ * reads (the list and dashboard first run the ocular repair; the read-only diagnose script does not).
+ */
+export async function readSalesStaffReportFilter(salesStaffId: string, status?: string) {
+  const { staleIds } = await getCanonicalActiveOcularAppointmentsForSalesStaff(salesStaffId);
   const filter: Record<string, unknown> = { salesStaffId, ...(await excludeCancelledDrafts()) };
   if (staleIds.length > 0) {
     filter.appointmentId = { $nin: staleIds };
@@ -1617,14 +1625,15 @@ async function buildSalesStaffReportFilter(salesStaffId: string, status?: string
 /**
  * Appointments that ended without a report: cancelled, No Show (an ocular as status no_show, an
  * office consultation as attendance no_show), Customer Declined or Rescheduled. submitReport refuses
- * these ("Save notes only"), so their drafts are never pending work.
+ * these ("Save notes only"), so their drafts are never pending work. `prefix` reads the fields of a
+ * looked-up appointment ("appointment.").
  */
-export function closedWithoutReportFilter(): Record<string, unknown> {
+export function closedWithoutReportFilter(prefix = ''): Record<string, unknown> {
   return {
     $or: [
-      { status: { $in: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] } },
+      { [`${prefix}status`]: { $in: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW] } },
       {
-        attendanceStatus: {
+        [`${prefix}attendanceStatus`]: {
           $in: [
             AppointmentAttendanceStatus.NO_SHOW,
             AppointmentAttendanceStatus.CUSTOMER_DECLINED,
@@ -1636,19 +1645,191 @@ export function closedWithoutReportFilter(): Record<string, unknown> {
   };
 }
 
+export type PendingVisitType = 'consultation' | 'ocular';
+
+export function normalizePendingVisitType(value?: unknown): PendingVisitType | undefined {
+  return value === 'consultation' || value === 'ocular' ? value : undefined;
+}
+
+function escapeRegex(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export interface PendingReportGroupRow {
+  _id: Types.ObjectId;
+  reportIds: Types.ObjectId[];
+  visitTypes: string[];
+  statuses: string[];
+  latestUpdate: Date;
+}
+
+export interface PendingReportGroupsResult {
+  counts: { all: number; consultation: number; ocular: number };
+  total: number;
+  rows: PendingReportGroupRow[];
+}
+
+/**
+ * The Sales Staff's pending visits (QA 2026-11-30: the dashboard said 14, the page it opened showed
+ * 9). ONE rule for the dashboard's Pending Reports and the My Pending Reports list: own draft or
+ * returned reports (consultation and ocular), one group per appointment, appointments closed without
+ * a report left out. A visit-type filter keeps whole groups, and paging is done on groups, so a visit
+ * is never split or dropped. `filter` comes from readSalesStaffReportFilter(id, 'pending').
+ */
+export async function pendingReportGroups(
+  salesStaffId: string,
+  filter: Record<string, unknown>,
+  options: { visitType?: PendingVisitType; search?: string; skip?: number; limit?: number } = {},
+): Promise<PendingReportGroupsResult> {
+  const search = options.search?.trim().slice(0, 100);
+  const searchStages: PipelineStage[] = [];
+  if (search) {
+    const tokens = search.split(/\s+/).filter(Boolean).map(escapeRegex);
+    searchStages.push(
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: 'customerId',
+          foreignField: '_id',
+          as: 'customer',
+          pipeline: [{ $project: { firstName: 1, lastName: 1 } }],
+        },
+      },
+      { $addFields: { reportIdText: { $map: { input: '$reportIds', in: { $toString: '$$this' } } } } },
+      {
+        $match: {
+          $or: [
+            {
+              $and: tokens.map((token) => ({
+                $or: [
+                  { 'customer.firstName': { $regex: token, $options: 'i' } },
+                  { 'customer.lastName': { $regex: token, $options: 'i' } },
+                ],
+              })),
+            },
+            { reportIdText: { $regex: escapeRegex(search), $options: 'i' } },
+          ],
+        },
+      },
+    );
+  }
+  const typeMatch: PipelineStage.FacetPipelineStage[] = options.visitType ? [{ $match: { visitTypes: options.visitType } }] : [];
+  const facet: Record<string, PipelineStage.FacetPipelineStage[]> = {
+    counts: [{
+      $group: {
+        _id: null,
+        all: { $sum: 1 },
+        consultation: { $sum: { $cond: [{ $in: ['consultation', '$visitTypes'] }, 1, 0] } },
+        ocular: { $sum: { $cond: [{ $in: ['ocular', '$visitTypes'] }, 1, 0] } },
+      },
+    }],
+    total: [...typeMatch, { $count: 'n' }],
+  };
+  // The dashboard only needs the counts; the list also reads one page of groups.
+  if (options.limit) {
+    facet.rows = [
+      ...typeMatch,
+      { $sort: { latestUpdate: -1, _id: -1 } },
+      { $skip: options.skip ?? 0 },
+      { $limit: options.limit },
+      { $project: { reportIds: 1, visitTypes: 1, statuses: 1, latestUpdate: 1 } },
+    ];
+  }
+
+  const [result] = await VisitReport.aggregate([
+    // Aggregations do not cast: the staff id must be an ObjectId here.
+    { $match: { ...filter, salesStaffId: new Types.ObjectId(salesStaffId) } },
+    {
+      $lookup: {
+        from: Appointment.collection.name,
+        localField: 'appointmentId',
+        foreignField: '_id',
+        as: 'appointment',
+        pipeline: [{ $project: { status: 1, attendanceStatus: 1 } }],
+      },
+    },
+    // A report without its appointment is not a visit (the old count left these out too).
+    { $unwind: '$appointment' },
+    { $match: { $nor: [closedWithoutReportFilter('appointment.')] } },
+    {
+      $group: {
+        _id: '$appointmentId',
+        reportIds: { $push: '$_id' },
+        visitTypes: { $addToSet: '$visitType' },
+        statuses: { $addToSet: '$status' },
+        latestUpdate: { $max: '$updatedAt' },
+        customerId: { $first: '$customerId' },
+      },
+    },
+    ...searchStages,
+    { $facet: facet },
+  ]).exec();
+
+  const counts = result?.counts?.[0];
+  return {
+    counts: { all: counts?.all ?? 0, consultation: counts?.consultation ?? 0, ocular: counts?.ocular ?? 0 },
+    total: result?.total?.[0]?.n ?? 0,
+    rows: result?.rows ?? [],
+  };
+}
+
 /**
  * The Sales Staff dashboard's Pending Reports: visits with a draft or returned report that can still
  * be completed. Drafts of appointments that ended without a report are left out (user decision
- * 2026-11-27: finished appointments are not counted on the dashboard).
+ * 2026-11-27). Same rule and grouping as the My Pending Reports list (QA 2026-11-30).
  */
 export async function countPendingReportGroupsForSalesStaff(salesStaffId: string) {
   const filter = await buildSalesStaffReportFilter(salesStaffId, 'pending');
-  const appointmentIds = await VisitReport.distinct('appointmentId', filter).exec();
-  if (!appointmentIds.length) return 0;
-  return Appointment.countDocuments({
-    _id: { $in: appointmentIds },
-    $nor: [closedWithoutReportFilter()],
-  }).exec();
+  return (await pendingReportGroups(salesStaffId, filter)).counts.all;
+}
+
+const PENDING_STATUS_ORDER: Record<string, number> = {
+  [VisitReportStatus.RETURNED]: 0,
+  [VisitReportStatus.DRAFT]: 1,
+};
+
+/**
+ * My Pending Reports (Sales Staff): the visits behind the dashboard's Pending Reports, a page of
+ * appointment groups at a time, each with every pending report of that visit (returned first).
+ */
+export async function listPendingReportGroupsForSalesStaff(
+  salesStaffId: string,
+  query: { visitType?: string; search?: string; page?: string; limit?: string },
+) {
+  const page = Math.max(parseInt(query.page || '1') || 1, 1);
+  const limit = Math.min(Math.max(parseInt(query.limit || '20') || 20, 1), 50);
+  const filter = await buildSalesStaffReportFilter(salesStaffId, 'pending');
+  const { counts, total, rows } = await pendingReportGroups(salesStaffId, filter, {
+    visitType: normalizePendingVisitType(query.visitType),
+    search: typeof query.search === 'string' ? query.search : undefined,
+    skip: (page - 1) * limit,
+    limit,
+  });
+
+  const reports = rows.length
+    ? await VisitReport.find({ _id: { $in: rows.flatMap((row) => row.reportIds) } })
+      .populate('customerId', 'firstName lastName email')
+      .populate('appointmentId', 'date slotCode type status customerAddress attendanceStatus actualArrivalAt consultationStartedAt consultationCompletedAt attendanceNotes attendanceUpdatedAt')
+      .lean()
+    : [];
+  const byId = new Map(reports.map((report) => [String(report._id), report]));
+
+  const items = rows.map((row) => {
+    const groupReports = row.reportIds
+      .map((id) => byId.get(String(id)))
+      .filter((report): report is NonNullable<typeof report> => Boolean(report))
+      .sort((a, b) => (PENDING_STATUS_ORDER[a.status] ?? 2) - (PENDING_STATUS_ORDER[b.status] ?? 2)
+        || new Date(b.updatedAt as Date).getTime() - new Date(a.updatedAt as Date).getTime());
+    return {
+      appointmentId: row._id,
+      visitTypes: [...row.visitTypes].sort(),
+      status: row.statuses.includes(VisitReportStatus.RETURNED) ? VisitReportStatus.RETURNED : VisitReportStatus.DRAFT,
+      latestUpdate: row.latestUpdate,
+      reports: groupReports,
+    };
+  });
+
+  return { items, total, counts, page, limit, hasMore: page * limit < total };
 }
 
 async function repairPromotableOcularReportsForSalesStaff(salesStaffId: string) {

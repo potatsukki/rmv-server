@@ -6,21 +6,29 @@ const mocks = vi.hoisted(() => ({
   autoAssign: vi.fn(),
   projectFindOneAndUpdate: vi.fn(),
   itemFindById: vi.fn(),
+  conflicts: vi.fn(),
+  lockFabricators: vi.fn(),
+  auditCreate: vi.fn(),
 }));
 
 vi.mock('../../models/Payment.js', () => ({ PaymentPlan: { findOne: mocks.planFindOne, find: vi.fn() } }));
 vi.mock('../../models/index.js', () => ({
   Project: { findById: mocks.projectFindById, findOneAndUpdate: mocks.projectFindOneAndUpdate, updateOne: vi.fn() },
   ProjectItem: { find: vi.fn(), updateMany: vi.fn(), findById: mocks.itemFindById },
+  AuditLog: { create: mocks.auditCreate },
 }));
 vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: vi.fn(), emitUserEvent: vi.fn(), notifyUsers: vi.fn() }));
 vi.mock('./fabrication-realtime.js', () => ({ emitFabricationTeamChanged: vi.fn() }));
 vi.mock('./target-finish.js', () => ({ applyTargetFinishDate: vi.fn() }));
 vi.mock('./fabrication-auto-assign.js', () => ({ autoAssignWaitingFabricationProjects: mocks.autoAssign }));
+vi.mock('./fabrication-scheduling.js', () => ({ findWorkshopConflicts: mocks.conflicts, lockFabricators: mocks.lockFabricators }));
+vi.mock('../appointments/sales-day-lock.js', () => ({ withSalesDayLocks: (fn: (locks: unknown) => unknown) => fn({ held: [] }) }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 import { handleInitialFabricationPaymentVerified, notifyFabricationTeamPaymentVerified } from './fabrication-start.js';
 import { createAndSendNotification, notifyUsers } from '../notifications/socket.service.js';
+import { emitFabricationTeamChanged } from './fabrication-realtime.js';
+import { AppError, ErrorCode } from '../../utils/appError.js';
 import { DeliveryType, PaymentStageStatus, ProjectStatus } from '../../utils/constants.js';
 
 const verifiedPlan = { stages: [{ status: PaymentStageStatus.VERIFIED }] };
@@ -40,6 +48,7 @@ describe('verified downpayment on a project without a team (panel note 2026-11-2
     vi.resetAllMocks();
     // A project-level plan whose first stage is verified: the project is ready to start.
     mocks.planFindOne.mockResolvedValue(verifiedPlan);
+    mocks.conflicts.mockResolvedValue([]);
   });
 
   it('runs the auto-assign and returns the project with its new lead; the assignment sends its own notices', async () => {
@@ -87,6 +96,79 @@ describe('verified downpayment on a project without a team (panel note 2026-11-2
 
     expect(mocks.autoAssign).not.toHaveBeenCalled();
   });
+
+  it('a new project in line pushes a realtime update (every waiting card shows the new count)', async () => {
+    mocks.projectFindById.mockResolvedValue(waitingProject());
+    mocks.autoAssign.mockResolvedValue(0);
+
+    await handleInitialFabricationPaymentVerified('project-1' as never, verifiedPlan);
+
+    expect(emitFabricationTeamChanged).toHaveBeenCalledWith(expect.objectContaining({ _id: 'project-1' }));
+  });
+});
+
+// QA 2026-11-30: a team chosen before the start is a reservation; once paid it waits for its lead.
+describe('verified downpayment on a reserved project', () => {
+  const reserved = (overrides: Record<string, unknown> = {}) => waitingProject({
+    projectNumber: 'PRJ-2026-00003', fabricationLeadId: 'andrew', fabricationAssistantIds: ['cy', 'dee'], ...overrides,
+  });
+  const titles = () => [
+    ...vi.mocked(createAndSendNotification).mock.calls.map((call) => `${String(call[0])}:${call[2]}`),
+    ...vi.mocked(notifyUsers).mock.calls.map((call) => `${(call[0] as unknown[]).map(String).join('+')}:${call[2]}`),
+  ];
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.planFindOne.mockResolvedValue(verifiedPlan);
+  });
+
+  it('keeps waiting for a busy lead: the lead hears it is his next project, the engineers and the customer are told', async () => {
+    mocks.projectFindById.mockResolvedValue(reserved());
+    mocks.conflicts.mockResolvedValue([{ staffId: 'andrew', name: 'Andrew Cruz', projectId: 'p-b', projectNumber: 'PRJ-2026-00001', role: 'Lead' }]);
+
+    const result = await handleInitialFabricationPaymentVerified('project-1' as never, verifiedPlan);
+
+    expect(result).toMatchObject({ status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: 'andrew' });
+    expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.lockFabricators).toHaveBeenCalledWith({ held: [] }, ['andrew', 'cy', 'dee'], 'andrew');
+    expect(titles()).toEqual(['andrew:Reserved Project Paid', 'customer-1:Fabrication Scheduled', 'engineer-1:Waiting for the Reserved Fabricator']);
+    const leadNotice = vi.mocked(createAndSendNotification).mock.calls[0]!;
+    expect(leadNotice[3]).toBe('The required payment for PRJ-2026-00003 "Railings" is verified. It is your next project and starts automatically when PRJ-2026-00001 reaches Quality Check.');
+    expect(vi.mocked(notifyUsers).mock.calls[0]![3]).toContain('Andrew Cruz starts it as soon as PRJ-2026-00001 reaches Quality Check');
+    expect(mocks.autoAssign).not.toHaveBeenCalled(); // never handed to someone else
+    expect(emitFabricationTeamChanged).toHaveBeenCalled();
+  });
+
+  it('never fails the payment while a fabricator lock is held: no start and no notice now, the next trigger starts it', async () => {
+    mocks.projectFindById.mockResolvedValue(reserved());
+    mocks.lockFabricators.mockRejectedValue(AppError.conflict('Another team assignment for this fabricator is being saved right now.', ErrorCode.SLOT_LOCKED));
+
+    await expect(handleInitialFabricationPaymentVerified('project-1' as never, verifiedPlan)).resolves.toMatchObject({ status: ProjectStatus.PAYMENT_PENDING });
+    expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(titles()).toEqual([]);
+  });
+
+  it('starts at once with a free lead, taking a busy assistant off with a notice and a System record', async () => {
+    mocks.projectFindById.mockResolvedValue(reserved());
+    mocks.conflicts.mockResolvedValue([{ staffId: 'cy', name: 'Cy Lim', projectId: 'p-c', projectNumber: 'PRJ-2026-00009', role: 'Lead' }]);
+    mocks.projectFindOneAndUpdate
+      .mockResolvedValueOnce(reserved({ fabricationAssistantIds: ['dee'] }))
+      .mockResolvedValueOnce(reserved({ fabricationAssistantIds: ['dee'], status: ProjectStatus.FABRICATION }));
+
+    const result = await handleInitialFabricationPaymentVerified('project-1' as never, verifiedPlan);
+
+    expect(result).toMatchObject({ status: ProjectStatus.FABRICATION, fabricationAssistantIds: ['dee'] });
+    expect(mocks.projectFindOneAndUpdate.mock.calls[0]![1]).toEqual({ $set: { fabricationAssistantIds: ['dee'] } });
+    expect(mocks.auditCreate).toHaveBeenCalledWith(expect.objectContaining({
+      details: { change: 'assistants_dropped_at_start', removed: [{ staffId: 'cy', onProjectNumber: 'PRJ-2026-00009' }] },
+    }));
+    expect(mocks.auditCreate.mock.calls[0]![0]).not.toHaveProperty('actorId');
+    const dropped = vi.mocked(createAndSendNotification).mock.calls.find((call) => call[0] === 'cy')!;
+    expect(dropped[2]).toBe('Fabrication Assignment Changed');
+    expect(dropped[3]).toContain('still on PRJ-2026-00009 in the workshop');
+    // The team that starts (Andrew + Dee) gets the payment notice; Cy does not.
+    expect(vi.mocked(notifyUsers).mock.calls.find((call) => call[2] === 'Full Payment Verified')?.[0]).toEqual(['andrew', 'dee']);
+  });
 });
 
 // Notifications per role 2026-11-28: the fabrication team's "paid" notices show under Payments.
@@ -97,7 +179,10 @@ describe('fabrication team payment notices', () => {
   const stage = (stageId: string, status: PaymentStageStatus, label = stageId) => ({ stageId, label, status });
   const noticesTitled = (title: string) => vi.mocked(notifyUsers).mock.calls.filter((call) => call[2] === title);
 
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.conflicts.mockResolvedValue([]);
+  });
 
   it.each([
     [2, '1st Payment Verified', 'The required downpayment for "Railings" is verified.'],
