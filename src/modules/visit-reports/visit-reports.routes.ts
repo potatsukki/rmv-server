@@ -21,6 +21,14 @@ router.get(
   ctrl.listVisitReports,
 );
 
+// ── My Pending Reports (Sales Staff, own visits only; before /:id) ──
+router.get(
+  '/pending',
+  authenticate,
+  authorize(Role.SALES_STAFF),
+  ctrl.listPendingVisitReports,
+);
+
 // ── Create (Sales Staff adds another project/report to an appointment) ──
 router.post(
   '/',

@@ -26,3 +26,16 @@ export function emitFabricationTeamChanged(project: { _id: unknown; customerId?:
     // Lists still refresh on their 30 s poll and when the socket reconnects.
   }
 }
+
+/**
+ * Realtime (QA 2026-11-30): a fabrication staff account was created, changed, disabled or enabled.
+ * Every open fabricator picker reloads, so a new person shows up without a browser refresh. Same
+ * event as a team change; the payload `{ staffChanged: true }` has no project.
+ */
+export function emitFabricationStaffChanged() {
+  try {
+    for (const role of TEAM_VIEWER_ROLES) emitRoleEvent(role, FABRICATION_TEAM_UPDATED_EVENT, { staffChanged: true });
+  } catch {
+    // Pickers still reload when they are opened again or the socket reconnects.
+  }
+}

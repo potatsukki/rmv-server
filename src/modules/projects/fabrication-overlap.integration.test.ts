@@ -20,6 +20,8 @@ import { createFabricationUpdate, deleteFabricationUpdate, getLatestFabricationS
 import { createAndSendNotification } from '../notifications/socket.service.js';
 import { recordCashPayment } from '../payments/payments.service.js';
 import { autoAssignWaitingFabricationProjects, listProjectsWaitingForFabricator, pickAutoAssignLead } from './fabrication-auto-assign.js';
+import { findWorkshopConflicts } from './fabrication-scheduling.js';
+import { paidReservations } from './fabrication-start.js';
 import { findFabricationTeamProblems } from './fabrication-team-audit.js';
 import { assignFabricationStaff, listFabricationStaffWorkload, transitionProject, updateFabricationAssistants } from './projects.service.js';
 
@@ -355,6 +357,21 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
           fabricationLeadId: pick(staff), fabricationAssistantIds: [], expectedLeadId: null, expectedAssistantIds: [],
         }, adminId);
       },
+      reserveBusy: async () => {
+        // QA 2026-11-30: the engineer reserves a fabricator who is busy in the workshop as the lead of
+        // a project not started yet; it must wait for him, never overlap.
+        const notStarted = (await activeProjects()).filter((item) => item.status === ProjectStatus.PAYMENT_PENDING);
+        const busy = [];
+        for (const id of staff) if ((await findWorkshopConflicts('000000000000000000000000', [id])).length) busy.push(id);
+        if (!notStarted.length || !busy.length) return null;
+        const target = pick(notStarted);
+        return assignFabricationStaff(String(target._id), {
+          fabricationLeadId: pick(busy),
+          fabricationAssistantIds: [],
+          expectedLeadId: target.fabricationLeadId ? String(target.fabricationLeadId) : null,
+          expectedAssistantIds: (target.fabricationAssistantIds || []).map(String),
+        }, engineerId);
+      },
       changeTeam: async () => {
         const teamed = (await activeProjects()).filter((item) => item.fabricationLeadId);
         if (!teamed.length) return null;
@@ -407,6 +424,12 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     const stillWaiting = await listProjectsWaitingForFabricator();
     const canTake = pickAutoAssignLead(await listFabricationStaffWorkload());
     expect({ waiting: stillWaiting.length > 0, canTake: Boolean(canTake) }).not.toEqual({ waiting: true, canTake: true });
+    // No paid reservation is left waiting for a lead who is free (QA 2026-11-30: "isusunod siya").
+    for (const reserved of await paidReservations()) {
+      const leadBusy = (await findWorkshopConflicts(String(reserved._id), [String(reserved.fabricationLeadId)])).length > 0;
+      expect({ seed, project: reserved.projectNumber, leadFreeButWaiting: !leadBusy })
+        .toEqual({ seed, project: reserved.projectNumber, leadFreeButWaiting: false });
+    }
     await expectNoOverlap(`seed ${seed}, end`);
     console.info(`[overlap stress] seed ${seed}:`, JSON.stringify(outcomes));
   }, 120_000);

@@ -5,6 +5,9 @@ const mocks = vi.hoisted(() => ({
   planFind: vi.fn(),
   paymentFind: vi.fn(),
   paid: vi.fn(),
+  paidReservations: vi.fn(),
+  reconcile: vi.fn(),
+  announce: vi.fn(),
   workload: vi.fn(),
   assignLead: vi.fn(),
 }));
@@ -14,8 +17,14 @@ vi.mock('../../models/index.js', () => ({
   Project: { find: (filter: unknown) => lean(mocks.projectFind(filter)) },
   PaymentPlan: { find: (filter: unknown) => lean(mocks.planFind(filter)) },
   Payment: { find: (filter: unknown) => lean(mocks.paymentFind(filter)) },
+  User: {},
 }));
-vi.mock('./fabrication-start.js', () => ({ hasRequiredInitialFabricationPayment: mocks.paid }));
+vi.mock('./fabrication-start.js', () => ({
+  hasRequiredInitialFabricationPayment: mocks.paid,
+  paidReservations: mocks.paidReservations,
+  reconcileFabricationStart: mocks.reconcile,
+  announceReservedProjectStart: mocks.announce,
+}));
 vi.mock('./projects.service.js', () => ({
   listFabricationStaffWorkload: mocks.workload,
   autoAssignFabricationLead: mocks.assignLead,
@@ -23,7 +32,7 @@ vi.mock('./projects.service.js', () => ({
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 import {
-  autoAssignWaitingFabricationProjects, listProjectsWaitingForFabricator, pickAutoAssignLead,
+  autoAssignWaitingFabricationProjects, listProjectsWaitingForFabricator, pickAutoAssignLead, startReadyReservations,
 } from './fabrication-auto-assign.js';
 import { FabricationStatus, PaymentStageStatus, ProjectStatus } from '../../utils/constants.js';
 
@@ -34,6 +43,7 @@ function member(overrides: Partial<Member>): Member {
     _id: 'staff', firstName: 'Ana', lastName: 'Reyes', availabilityNote: undefined,
     workloadStatus: 'available', activeProjectCount: 0, activeProjects: [], deliveryDates: [],
     freeAt: null, lowestProgressPercent: 100, hasTeamProject: false, teamStatus: 'free',
+    reservedProjects: [], hasPaidReservation: false,
     ...overrides,
   } as Member;
 }
@@ -50,6 +60,9 @@ beforeEach(() => {
   mocks.planFind.mockReturnValue([]);
   mocks.paymentFind.mockReturnValue([]);
   mocks.paid.mockResolvedValue(true);
+  mocks.paidReservations.mockResolvedValue([]);
+  mocks.reconcile.mockResolvedValue({ project: null, paymentReady: true, activated: false });
+  mocks.announce.mockResolvedValue(undefined);
   mocks.workload.mockResolvedValue([]);
   mocks.assignLead.mockResolvedValue({ _id: 'assigned' });
 });
@@ -76,6 +89,53 @@ describe('pickAutoAssignLead', () => {
       member({ _id: 'leave', workloadStatus: 'on_leave' }),
       member({ _id: 'off', workloadStatus: 'unavailable', teamStatus: 'finishing' }),
     ])).toBeNull();
+  });
+
+  it('skips someone whose paid reservation waits for them (it is their next project), but not an unpaid one', () => {
+    const spokenFor = member({ _id: 'andrew', hasPaidReservation: true, reservedProjects: [{ _id: 'r', projectNumber: 'PRJ-9', title: 'Gate', role: 'lead', paid: true }] });
+    const onHold = member({ _id: 'cy', reservedProjects: [{ _id: 'h', projectNumber: 'PRJ-8', title: 'Rail', role: 'lead', paid: false }] });
+    expect(pickAutoAssignLead([spokenFor, onHold])).toEqual({ member: onHold, reason: { kind: 'free' } });
+    expect(pickAutoAssignLead([spokenFor])).toBeNull();
+  });
+});
+
+describe('startReadyReservations', () => {
+  it("starts each lead's earliest paid reservation first, and keeps a busy lead's later ones waiting", async () => {
+    mocks.paidReservations.mockResolvedValue([
+      { _id: 'andrew-late', projectNumber: 'PRJ-3', fabricationLeadId: 'andrew', createdAt: new Date('2026-11-01') },
+      { _id: 'andrew-early', projectNumber: 'PRJ-1', fabricationLeadId: 'andrew', createdAt: new Date('2026-11-01') },
+      { _id: 'ben-only', projectNumber: 'PRJ-2', fabricationLeadId: 'ben', createdAt: new Date('2026-11-01') },
+    ]);
+    mocks.planFind.mockReturnValue([
+      { projectId: 'andrew-late', stages: [{ stageId: 'a-late' }] },
+      { projectId: 'andrew-early', stages: [{ stageId: 'a-early' }] },
+      { projectId: 'ben-only', stages: [{ stageId: 'b' }] },
+    ]);
+    mocks.paymentFind.mockReturnValue([
+      { stageId: 'a-late', verifiedAt: new Date('2026-11-27T09:00:00Z') },
+      { stageId: 'a-early', verifiedAt: new Date('2026-11-25T09:00:00Z') },
+      { stageId: 'b', verifiedAt: new Date('2026-11-26T09:00:00Z') },
+    ]);
+    const started = { _id: 'andrew-early', title: 'Gate' };
+    mocks.reconcile.mockImplementation(async (id: string) => (id === 'andrew-early'
+      ? { project: started, paymentReady: true, activated: true }
+      : { project: { _id: id }, paymentReady: true, activated: false, waitingFor: { staffId: 'ben', projectNumber: 'PRJ-7' } }));
+
+    await expect(startReadyReservations('fabrication_update')).resolves.toBe(1);
+    // Andrew's later reservation is not even tried: his earliest one just started.
+    expect(mocks.reconcile.mock.calls.map(([id]) => id)).toEqual(['andrew-early', 'ben-only']);
+    expect(mocks.announce).toHaveBeenCalledTimes(1);
+    expect(mocks.announce).toHaveBeenCalledWith(started);
+  });
+
+  it('runs before the general line in every auto-assign, and a failed start never throws', async () => {
+    mocks.paidReservations.mockResolvedValue([{ _id: 'r-1', fabricationLeadId: 'andrew' }]);
+    mocks.reconcile.mockRejectedValue(new Error('database hiccup'));
+    mocks.projectFind.mockReturnValue([{ _id: 'p-1' }]);
+    mocks.workload.mockResolvedValue([member({ _id: 'free' })]);
+
+    await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(1);
+    expect(mocks.reconcile.mock.invocationCallOrder[0]).toBeLessThan(mocks.assignLead.mock.invocationCallOrder[0]!);
   });
 });
 

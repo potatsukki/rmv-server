@@ -22,6 +22,12 @@ export const listVisitReports = asyncHandler(async (req: Request, res: Response)
   res.json({ success: true, data: result });
 });
 
+// ── My Pending Reports (Sales Staff): same visits as the dashboard's Pending Reports ──
+export const listPendingVisitReports = asyncHandler(async (req: Request, res: Response) => {
+  const result = await visitReportsService.listPendingReportGroupsForSalesStaff(req.userId!, req.query as any);
+  res.json({ success: true, data: result });
+});
+
 // ── Create Visit Report (+ Add Another Project) ──
 export const createVisitReport = asyncHandler(async (req: Request, res: Response) => {
   const report = await visitReportsService.createReport(

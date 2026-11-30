@@ -3,6 +3,7 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import * as projectsService from './projects.service.js';
 import { maskProjectTotalCostForActor } from './projects.list-policy.js';
 import * as designFeeService from './design-fee.service.js';
+import * as fabricationQueue from './fabrication-auto-assign.js';
 import { Role } from '../../utils/constants.js';
 import { AppError } from '../../utils/appError.js';
 
@@ -85,6 +86,11 @@ export const updateFabricationAssistants = asyncHandler(async (req: Request, res
 export const listFabricationStaffWorkload = asyncHandler(async (_req: Request, res: Response) => {
   const staff = await projectsService.listFabricationStaffWorkload();
   res.json({ success: true, data: staff });
+});
+
+export const getFabricationQueueStatus = asyncHandler(async (req: Request, res: Response) => {
+  const status = await fabricationQueue.getFabricationQueueStatus(req.params.id as string);
+  res.json({ success: true, data: status });
 });
 
 export const assignDeliveryCrew = asyncHandler(async (req: Request, res: Response) => {

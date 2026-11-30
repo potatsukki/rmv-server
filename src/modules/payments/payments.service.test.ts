@@ -96,6 +96,16 @@ vi.mock('../../utils/logger.js', () => ({
 vi.mock('../projects/fabrication-auto-assign.js', () => ({
   autoAssignWaitingFabricationProjects: vi.fn().mockResolvedValue(0),
 }));
+// The start of a reserved project checks its lead under fabricator locks (real-DB tests cover them).
+vi.mock('../projects/fabrication-scheduling.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../projects/fabrication-scheduling.js')>()),
+  findWorkshopConflicts: vi.fn().mockResolvedValue([]),
+  lockFabricators: vi.fn(),
+}));
+vi.mock('../appointments/sales-day-lock.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../appointments/sales-day-lock.js')>()),
+  withSalesDayLocks: (fn: (locks: unknown) => unknown) => fn({ held: [] }),
+}));
 
 import { reconcileFabricationStart } from '../projects/fabrication-start.js';
 import {
@@ -228,7 +238,7 @@ describe('fabrication activation after initial payment', () => {
 
     expect(result).toMatchObject({ paymentReady: true, activated: true, project: { status: ProjectStatus.FABRICATION } });
     expect(mockProjectFindOneAndUpdate).toHaveBeenCalledWith(
-      { _id: project._id, status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: { $ne: null } },
+      { _id: project._id, status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: 'fabricator-1' },
       { $set: { status: ProjectStatus.FABRICATION } },
       { returnDocument: 'after' },
     );

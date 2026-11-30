@@ -133,6 +133,14 @@ router.get(
   ctrl.listFabricationStaffWorkload,
 );
 
+// Where a project waiting for a fabricator stands: its place in line, or the reserved lead it waits for.
+router.get(
+  '/:id/fabrication-queue',
+  authenticate,
+  authorize(Role.ENGINEER, Role.ADMIN),
+  ctrl.getFabricationQueueStatus,
+);
+
 router.post(
   '/:id/assign-delivery-crew',
   authenticate,
