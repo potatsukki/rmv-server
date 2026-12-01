@@ -21,10 +21,24 @@ export const selectCashSchema = gcashTargetObject
 export const ocularFeeAckSchema = z.object({
   acknowledgeNonRefundable: z.literal(true, { message: OCULAR_FEE_ACK_MESSAGE }),
 });
+/**
+ * GCash prints the reference in groups ("Ref No. 9046 938 268510"). Spaces are dropped before
+ * any check, so the live duplicate check and the final submit treat "9046 938 268510" and
+ * "9046938268510" as the same reference. It stays a string, so leading zeros are kept.
+ */
+export function normalizeGcashReference(value: string) {
+  return value.replace(/\s+/g, '');
+}
+export const GCASH_REFERENCE_MESSAGE = 'Enter the 13-digit GCash reference number';
+export const gcashReferenceNumberSchema = z.string()
+  .transform(normalizeGcashReference)
+  .pipe(z.string().regex(/^\d{13}$/, GCASH_REFERENCE_MESSAGE));
+/** Live "already used?" check while the customer fills in the GCash form (before submitting). */
+export const gcashReferenceCheckSchema = z.object({ referenceNumber: gcashReferenceNumberSchema });
 export const submitGcashSchema = z.object({
   bookingId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
   stageId: z.string().min(1).max(100).optional(),
-  referenceNumber: z.string().trim().regex(/^\d{13}$/, 'Enter the 13-digit GCash reference number'),
+  referenceNumber: gcashReferenceNumberSchema,
   // amountPaid and paymentDate are not accepted from the client: the amount is the
   // backend-computed amount due and the date is the moment of submission. The GCash
   // reference number is the unique evidence the cashier verifies against.

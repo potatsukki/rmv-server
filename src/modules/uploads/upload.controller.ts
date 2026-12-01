@@ -4,9 +4,18 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { Role } from '../../utils/constants.js';
 import { AppError } from '../../utils/appError.js';
 
+/**
+ * A customer's GCash receipt screenshot opens only for that customer and the people who verify
+ * payments: the Cashier and the Admin (the backup cashier, who also approves or rejects GCash
+ * payments; user decision 2026-12-01). Other staff and other customers are refused.
+ */
+const PAYMENT_PROOF_REVIEWERS: Role[] = [Role.CASHIER, Role.ADMIN];
+
 async function assertGcashFileAccess(key: string, userId: string, roles: Role[]) {
   const owner = /^payment-proofs\/([a-f\d]{24})\//i.exec(key)?.[1];
-  if (owner && owner !== userId && !roles.includes(Role.CASHIER)) throw AppError.forbidden('Payment proof access denied');
+  if (owner && owner !== userId && !roles.some((role) => PAYMENT_PROOF_REVIEWERS.includes(role))) {
+    throw AppError.forbidden('Payment proof access denied');
+  }
 }
 
 export const getSignedUploadUrl = asyncHandler(async (req: Request, res: Response) => {
