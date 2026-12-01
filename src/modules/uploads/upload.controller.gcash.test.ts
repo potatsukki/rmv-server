@@ -23,7 +23,7 @@ describe('GCash screenshot and QR access', () => {
     const result = await invoke(getSignedUploadUrl, other, [Role.CUSTOMER], { folder: `payment-proofs/${owner}`, filename: 'proof.png', contentType: 'image/png' });
     expect(result.next.mock.calls[0]?.[0]?.statusCode).toBe(403); expect(storage.upload).not.toHaveBeenCalled();
   });
-  it.each([[Role.CUSTOMER], [Role.ADMIN], [Role.SALES_STAFF]])('blocks non-owner proof reads for %s', async (...roles) => {
+  it.each([[Role.CUSTOMER], [Role.SALES_STAFF], [Role.ENGINEER], [Role.APPOINTMENT_AGENT], [Role.FABRICATION_STAFF]])('blocks non-owner proof reads for %s', async (...roles) => {
     const result = await invoke(getSignedDownloadUrl, other, roles as Role[], { key: `payment-proofs/${owner}/proof.png` });
     expect(result.next.mock.calls[0]?.[0]?.statusCode).toBe(403); expect(storage.download).not.toHaveBeenCalled();
   });
@@ -31,6 +31,17 @@ describe('GCash screenshot and QR access', () => {
     await invoke(getSignedDownloadUrl, owner, [Role.CUSTOMER], { key: `payment-proofs/${owner}/proof.png` });
     await invoke(getSignedDownloadUrl, other, [Role.CASHIER], { key: `payment-proofs/${owner}/proof.png` });
     expect(storage.download).toHaveBeenCalledTimes(2);
+  });
+  // User decision 2026-12-01: the Admin approves or rejects GCash payments as the backup cashier,
+  // so the Admin must see the customer's GCash receipt image too ("Unable to load proof" before).
+  it('permits the admin (backup cashier) to read a customer GCash receipt', async () => {
+    const signed = await invoke(getSignedDownloadUrl, other, [Role.ADMIN], { key: `payment-proofs/${owner}/receipt.jpg` });
+    expect(signed.next).not.toHaveBeenCalled();
+    expect(signed.res.json).toHaveBeenCalledWith({ success: true, data: { downloadUrl: 'signed-download' } });
+    const viewed = await invoke(viewFile, other, [Role.ADMIN], {}, { key: `payment-proofs/${owner}/receipt.jpg` });
+    expect(viewed.next).not.toHaveBeenCalled();
+    expect(viewed.res.redirect).toHaveBeenCalledWith('signed-download');
+    expect(storage.download).toHaveBeenCalledWith(`payment-proofs/${owner}/receipt.jpg`);
   });
   it('blocks access through the image redirect endpoint as well', async () => {
     const result = await invoke(viewFile, other, [Role.CUSTOMER], {}, { key: `payment-proofs/${owner}/proof.png` });

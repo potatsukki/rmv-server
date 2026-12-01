@@ -25,8 +25,8 @@ vi.mock('../projects/fabrication-start.js', () => ({
 vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: vi.fn(), notifyRole: vi.fn(), emitRoleEvent: vi.fn(), emitUserEvent: vi.fn(), notifyUsers: vi.fn(), emitPaymentsQueueUpdated: vi.fn() }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn() } }));
 
-import { resolveGcashTarget, submitGcash, reviewGcash, getGcashContext, recordBookingCash } from './gcash.service.js';
-import { gcashTargetSchema, submitGcashSchema } from './gcash.validation.js';
+import { resolveGcashTarget, submitGcash, reviewGcash, getGcashContext, recordBookingCash, checkGcashReference, gcashReferenceUsedFilter } from './gcash.service.js';
+import { gcashReferenceCheckSchema, gcashTargetSchema, normalizeGcashReference, submitGcashSchema } from './gcash.validation.js';
 import { Role, PaymentMethod, PaymentStageStatus, AppointmentStatus, NotificationCategory } from '../../utils/constants.js';
 import { authorize } from '../../middleware/rbac.js';
 import { notifyFabricationTeamPaymentVerified } from '../projects/fabrication-start.js';
@@ -81,6 +81,41 @@ describe('GCash request validation', () => {
   });
   it('removes client-supplied payment status, amounts and payment date', () => {
     expect(submitGcashSchema.parse({ ...submission, paymentStatus: 'paid', amountRequired: 1, amountPaid: 1, paymentDate: '2020-01-01T00:00:00Z' })).toEqual(submission);
+  });
+  // The receipt prints "Ref No. 9046 938 268510"; the submit and the live check read it the same way.
+  it('drops spaces from the reference and keeps the existing 13-digit rule', () => {
+    expect(normalizeGcashReference(' 9046 938\t268510 ')).toBe('9046938268510');
+    expect(submitGcashSchema.parse({ ...submission, referenceNumber: '9046 938 268510' }).referenceNumber).toBe('9046938268510');
+    expect(gcashReferenceCheckSchema.parse({ referenceNumber: '0046 938 268510' })).toEqual({ referenceNumber: '0046938268510' });
+    for (const referenceNumber of ['', '904693826851', '90469382685100', '9046-938-268510', 'ABCD938268510', '9O46938268510']) {
+      expect(submitGcashSchema.safeParse({ ...submission, referenceNumber }).success).toBe(false);
+      expect(gcashReferenceCheckSchema.safeParse({ referenceNumber }).success).toBe(false);
+    }
+  });
+});
+
+describe('Live GCash reference check (before submitting)', () => {
+  it('uses the same "already used" rule as the submit, on the normalized reference', async () => {
+    db.exists.mockReturnValue(query(null));
+    await expect(checkGcashReference('9046 938 268510')).resolves.toEqual({ available: true });
+    expect(db.exists).toHaveBeenCalledWith({ method: 'gcash', $or: [
+      { referenceNumber: '9046938268510' }, { gcashReferenceNumber: '9046938268510' },
+    ] });
+    expect(gcashReferenceUsedFilter('9046938268510')).toEqual(db.exists.mock.calls[0]![0]);
+  });
+  it('answers availability only, never details of the other payment', async () => {
+    db.exists.mockReturnValue(query({ _id: paymentId, customerId: '999999999999999999999999', amountPaid: 1250 }));
+    const result = await checkGcashReference('9046938268510');
+    expect(result).toEqual({ available: false });
+    expect(Object.keys(result)).toEqual(['available']);
+  });
+  it('submits a spaced reference in its normalized form', async () => {
+    db.appointment.mockReturnValue(query(booking()));
+    await submitGcash({ ...submission, referenceNumber: '1234 567 890123' }, customerId);
+    expect(db.exists).toHaveBeenCalledWith({ method: 'gcash', $or: [
+      { referenceNumber: '1234567890123' }, { gcashReferenceNumber: '1234567890123' },
+    ] });
+    expect(db.create.mock.calls[0]?.[0]?.[0]).toMatchObject({ referenceNumber: '1234567890123', gcashReferenceNumber: '1234567890123', paymentStatus: 'pending_verification' });
   });
 });
 

@@ -1,4 +1,5 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
+import type { Request } from 'express';
 
 /**
  * Rate limiters:
@@ -33,6 +34,34 @@ export const emailCheckLimiter = rateLimit({
     error: {
       code: 'RATE_LIMITED',
       message: 'Too many email checks. Please wait 1 minute.',
+    },
+  },
+});
+
+export const GCASH_REFERENCE_CHECKS_PER_MINUTE = 30;
+
+/**
+ * Budget key for the live GCash reference check: the signed-in customer, NOT the IP address.
+ * Customers on the same Wi-Fi/NAT share one IP, so an IP key let one customer use up everyone's
+ * checks (QA 2026-12-01). The route authenticates before this limiter runs; the IP fallback is
+ * only a safety net. (Every POST also still counts toward the global per-IP apiLimiter.)
+ */
+export function gcashReferenceCheckKey(req: Request) {
+  return req.userId ? `customer:${req.userId}` : `ip:${ipKeyGenerator(req.ip ?? '')}`;
+}
+
+/** Live GCash reference "already used?" check: enough for typing and OCR, too low for bulk lookups. */
+export const gcashReferenceCheckLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: GCASH_REFERENCE_CHECKS_PER_MINUTE,
+  keyGenerator: gcashReferenceCheckKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: {
+      code: 'RATE_LIMITED',
+      message: 'Too many reference checks. Please wait 1 minute.',
     },
   },
 });

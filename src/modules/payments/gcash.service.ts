@@ -11,10 +11,35 @@ import { issueGcashReceipt } from './payments.service.js';
 import { handleInitialFabricationPaymentVerified, notifyFabricationTeamPaymentVerified } from '../projects/fabrication-start.js';
 import { completeDesignFeeOnlinePayment, DESIGN_FEE_STAGE_PREFIX } from '../projects/design-fee.service.js';
 import type { GcashTarget, SubmitGcashInput } from './gcash.validation.js';
-import { gcashSettingsSchema } from './gcash.validation.js';
+import { gcashSettingsSchema, normalizeGcashReference } from './gcash.validation.js';
 import { logger } from '../../utils/logger.js';
 
 const DUPLICATE_REFERENCE_MESSAGE = 'This GCash reference number has already been used. Please check your payment details.';
+
+/**
+ * The ONE "already used" rule, shared by the live check and the final submit: any GCash payment
+ * record with this reference, from any customer and in any status (pending, approved, rejected,
+ * flagged duplicate), whether it is the typed reference or the active one.
+ */
+export function gcashReferenceUsedFilter(referenceNumber: string) {
+  return {
+    method: PaymentMethod.GCASH,
+    $or: [{ referenceNumber }, { gcashReferenceNumber: referenceNumber }],
+  };
+}
+
+export async function isGcashReferenceUsed(referenceNumber: string, session?: ClientSession | null) {
+  return Boolean(await Payment.exists(gcashReferenceUsedFilter(normalizeGcashReference(referenceNumber))).session(session ?? null));
+}
+
+/**
+ * Live check for the customer's GCash form. It answers availability only: nothing about the
+ * other payment (customer, project, amount, status) leaves the server. "Available" only means
+ * no duplicate; the cashier still verifies the payment itself.
+ */
+export async function checkGcashReference(referenceNumber: string) {
+  return { available: !(await isGcashReferenceUsed(referenceNumber)) };
+}
 
 export async function resolveGcashTarget(target: GcashTarget, customerId: string, session?: ClientSession, readOnly = false) {
   if (target.bookingId) {
@@ -72,7 +97,9 @@ export async function getGcashContext(target: GcashTarget, customerId: string) {
   };
 }
 
-export async function submitGcash(input: SubmitGcashInput, customerId: string) {
+export async function submitGcash(rawInput: SubmitGcashInput, customerId: string) {
+  // The route schema already normalizes; direct callers get the same treatment.
+  const input = { ...rawInput, referenceNumber: normalizeGcashReference(rawInput.referenceNumber) };
   const settings = gcashSettingsSchema.safeParse(await getConfigValue('gcash_payment', {}));
   if (!settings.success || (!settings.data.accountNumber && !settings.data.qrCodeKey)) throw AppError.badRequest('RMV GCash payment information has not been configured');
   if (input.proofKey) {
@@ -94,9 +121,7 @@ export async function submitGcash(input: SubmitGcashInput, customerId: string) {
       await scope.project!.save({ session });
     }
     // Rejected attempts also count as used references and stay in the audit history.
-    const reusedReference = duplicateFromRace || Boolean(await Payment.exists({ method: PaymentMethod.GCASH,
-      $or: [{ referenceNumber: input.referenceNumber }, { gcashReferenceNumber: input.referenceNumber }],
-    }).session(session));
+    const reusedReference = duplicateFromRace || await isGcashReferenceUsed(input.referenceNumber, session);
     const awaitingReview = scope.booking?.ocularFeeStatus === 'proof_submitted' || scope.stage?.status === PaymentStageStatus.PROOF_SUBMITTED || Boolean(scope.designFeeAwaitingReview);
     if (awaitingReview && !reusedReference) throw AppError.conflict('A payment is already awaiting verification');
     const status = reusedReference ? PaymentStageStatus.DECLINED : PaymentStageStatus.PROOF_SUBMITTED;
@@ -144,9 +169,7 @@ export async function submitGcash(input: SubmitGcashInput, customerId: string) {
     const conflict = error as { code?: number; keyPattern?: Record<string, unknown>; keyValue?: Record<string, unknown>; message?: string };
     if (conflict.code !== 11000) throw error;
     const referenceConflict = conflict.keyPattern?.gcashReferenceNumber || conflict.keyValue?.gcashReferenceNumber || conflict.message?.includes('gcashReferenceNumber_1')
-      || await Payment.exists({ method: PaymentMethod.GCASH,
-        $or: [{ referenceNumber: input.referenceNumber }, { gcashReferenceNumber: input.referenceNumber }],
-      }).session(null);
+      || await isGcashReferenceUsed(input.referenceNumber, null);
     if (referenceConflict) {
       // The first transaction rolled back. Persist the race loser as a separate rejected attempt.
       await mongoose.connection.transaction((session) => recordSubmission(session, true));

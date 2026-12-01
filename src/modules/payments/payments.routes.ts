@@ -5,9 +5,10 @@ import { authorize } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import { Role } from '../../utils/constants.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
-import { gcashTargetSchema, selectCashSchema, submitGcashSchema } from './gcash.validation.js';
+import { gcashReferenceCheckLimiter } from '../../middleware/rateLimiter.js';
+import { gcashReferenceCheckSchema, gcashTargetSchema, selectCashSchema, submitGcashSchema } from './gcash.validation.js';
 import { recordOcularFeeNonRefundableAck } from '../appointments/appointments.service.js';
-import { getGcashContext, submitGcash, reviewGcash, selectCash } from './gcash.service.js';
+import { checkGcashReference, getGcashContext, submitGcash, reviewGcash, selectCash } from './gcash.service.js';
 import { listGcashPayments, listPendingPayments, type GcashQueueFilter } from './payments.service.js';
 import {
   createPaymentPlanSchema,
@@ -35,6 +36,12 @@ router.post('/gcash/cash', authenticate, authorize(Role.CUSTOMER), validate(sele
 }));
 router.get('/gcash/context', authenticate, authorize(Role.CUSTOMER), validate(gcashTargetSchema, 'query'), asyncHandler(async (req, res) => {
   res.json({ success: true, data: await getGcashContext(gcashTargetSchema.parse(req.query), req.userId!) });
+}));
+// Live duplicate check before submitting. POST keeps the reference number out of access-log URLs.
+// The answer is availability only; the submit below still enforces the same rule.
+// Order matters: the limiter counts per signed-in customer, so authenticate/authorize run first.
+router.post('/gcash/reference-check', authenticate, authorize(Role.CUSTOMER), gcashReferenceCheckLimiter, validate(gcashReferenceCheckSchema), asyncHandler(async (req, res) => {
+  res.json({ success: true, data: await checkGcashReference(req.body.referenceNumber) });
 }));
 router.post('/gcash/submit', authenticate, authorize(Role.CUSTOMER), validate(submitGcashSchema), asyncHandler(async (req, res) => {
   if (req.body.bookingId) await recordOcularFeeNonRefundableAck(req.body.bookingId, req.userId!);

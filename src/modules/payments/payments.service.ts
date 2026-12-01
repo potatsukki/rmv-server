@@ -770,6 +770,8 @@ export async function getMyPaymentHistory(customerId: string) {
     status: string;
     method?: string;
     referenceNumber?: string;
+    /** The customer's own uploaded GCash receipt (payment-proofs/<customerId>/...), for Payment Details. */
+    proofKey?: string;
     receiptNumber?: string;
     description: string;
     date: string;
@@ -791,6 +793,7 @@ export async function getMyPaymentHistory(customerId: string) {
       status: p.paymentStatus || p.status,
       method: p.method,
       referenceNumber: p.referenceNumber,
+      proofKey: p.proofKey,
       receiptNumber: p.receiptNumber,
       description: p.stageId?.startsWith('design-fee-')
         ? `Design Fee — ${projectMap.get(p.projectId.toString()) || 'Project'}`
@@ -819,6 +822,7 @@ export async function getMyPaymentHistory(customerId: string) {
   for (const payment of bookingPayments) {
     history.push({ _id: payment._id.toString(), bookingId: payment.bookingId?.toString(), type: 'ocular_fee', amount: payment.amountPaid || payment.amountRequired || 0,
       status: payment.paymentStatus || payment.status, method: payment.method, referenceNumber: payment.referenceNumber,
+      proofKey: payment.proofKey,
       receiptNumber: payment.receiptNumber, description: 'Booking Payment', date: payment.createdAt.toISOString(),
       declineReason: payment.declineReason, verifiedAt: payment.verifiedAt, rejectedAt: payment.rejectedAt,
       rejectionReason: payment.rejectionReason, duplicateReference: payment.duplicateReference, rejectionSource: payment.rejectionSource,
