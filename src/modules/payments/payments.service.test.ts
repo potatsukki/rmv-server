@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../../services/receipt-costing.js', () => ({ getReceiptCosting: vi.fn() }));
 
 const {
   mockPaymentFindById,
@@ -10,6 +11,7 @@ const {
   mockPaymentPlanFindOne,
   mockPaymentCreate,
   mockUserFindById,
+  mockAppointmentFindById,
   mockReceiptCounterUpdate,
   mockAuditCreate,
 } = vi.hoisted(() => ({
@@ -22,6 +24,7 @@ const {
   mockPaymentPlanFindOne: vi.fn(),
   mockPaymentCreate: vi.fn(),
   mockUserFindById: vi.fn(),
+  mockAppointmentFindById: vi.fn(),
   mockReceiptCounterUpdate: vi.fn(),
   mockAuditCreate: vi.fn(),
 }));
@@ -44,7 +47,7 @@ vi.mock('../../models/index.js', () => ({
   User: { findById: mockUserFindById },
   AuditLog: { create: mockAuditCreate },
   ReceiptCounter: { findOneAndUpdate: mockReceiptCounterUpdate },
-  Appointment: {},
+  Appointment: { findById: mockAppointmentFindById },
 }));
 vi.mock('../../models/Payment.js', () => ({ PaymentPlan: { findOne: mockPaymentPlanFindOne } }));
 
@@ -115,7 +118,12 @@ import {
   listPendingPayments,
   listGcashPayments,
   getReceiptDownloadUrl,
+  issueGcashReceipt,
 } from './payments.service.js';
+import { sendPaymentVerifiedEmail } from '../notifications/email.service.js';
+import { generateReceiptPdf } from '../../services/receipt.service.js';
+import { r2Client } from '../../config/r2.js';
+import { getReceiptCosting } from '../../services/receipt-costing.js';
 import { PaymentMethod, PaymentStageStatus, ProjectStatus, Role } from '../../utils/constants.js';
 
 describe('flagged GCash history', () => {
@@ -350,5 +358,83 @@ describe('receipt download for an ocular booking payment (no project)', () => {
   it('lets the customer who paid open it, and denies another customer', async () => {
     await expect(getReceiptDownloadUrl('pay-1', 'customer-1', [Role.CUSTOMER])).resolves.toMatchObject({ key: 'receipts/1.pdf' });
     await expect(getReceiptDownloadUrl('pay-1', 'customer-2', [Role.CUSTOMER])).rejects.toThrow('Access denied');
+  });
+});
+
+describe('approved GCash PDF receipt email', () => {
+  const pdf = Buffer.from('%PDF-1.7 test receipt');
+  let receiptPayment: Parameters<typeof issueGcashReceipt>[0];
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mockUserFindById.mockImplementation(async (id) => id === 'customer-email'
+      ? { firstName: 'Test', lastName: 'Customer', email: 'customer@example.test' }
+      : { firstName: 'Ada', lastName: 'Admin' });
+    mockProjectFindById.mockResolvedValue({ title: 'Test Project' });
+    mockAppointmentFindById.mockResolvedValue({ appointmentNumber: 'APT-TEST' });
+    mockPaymentPlanFindOne.mockResolvedValue({ totalAmount: 2000, stages: [
+      { stageId: 'final-stage', label: 'Final Payment', amountPaid: 1000, creditApplied: 0 },
+    ] });
+    mockReceiptCounterUpdate.mockResolvedValue({ lastSeq: 77 });
+    vi.mocked(generateReceiptPdf).mockResolvedValue(pdf);
+    vi.mocked(r2Client.send).mockResolvedValue({} as never);
+    receiptPayment = {
+      _id: 'payment-email', customerId: 'customer-email', projectId: 'project-email',
+      stageId: 'final-stage', method: PaymentMethod.GCASH, amountPaid: 1000,
+      amountRequired: 1000, paymentStatus: 'paid', status: PaymentStageStatus.VERIFIED,
+      verifiedBy: 'admin-email', verifiedAt: new Date('2026-12-01T10:00:00Z'),
+      save: vi.fn().mockResolvedValue(undefined),
+    } as unknown as Parameters<typeof issueGcashReceipt>[0];
+  });
+
+  it('emails the approved final payment receipt to the customer with the generated PDF', async () => {
+    const costing = { version: 1, rows: [{ label: 'Materials', amount: 1500 }, { label: 'Labor', amount: 500 }], subtotal: 2000, discount: 0, quotationTotal: 2000, adjustments: [], planTotal: 2000 };
+    vi.mocked(getReceiptCosting).mockResolvedValue(costing);
+    await issueGcashReceipt(receiptPayment);
+    expect(generateReceiptPdf).toHaveBeenCalledWith(expect.objectContaining({ costing, totalProjectCost: 2000 }));
+    expect(sendPaymentVerifiedEmail).toHaveBeenCalledExactlyOnceWith('customer@example.test', {
+      amount: expect.stringContaining('1,000.00'), stageLabel: 'Final Payment',
+      receiptNumber: receiptPayment.receiptNumber, projectId: 'project-email', paymentStageId: 'final-stage',
+    }, pdf);
+    expect(receiptPayment.receiptKey).toMatch(/^receipts\//);
+    expect(vi.mocked(receiptPayment.save).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(sendPaymentVerifiedEmail).mock.invocationCallOrder[0]!);
+  });
+
+  it('also emails a receipt for an approved ocular booking', async () => {
+    receiptPayment.projectId = undefined;
+    receiptPayment.bookingId = 'booking-email' as never;
+    receiptPayment.stageId = 'ocular-booking-email';
+    await issueGcashReceipt(receiptPayment);
+    expect(sendPaymentVerifiedEmail).toHaveBeenCalledExactlyOnceWith('customer@example.test',
+      expect.objectContaining({ stageLabel: 'Ocular Visit Fee', receiptNumber: receiptPayment.receiptNumber }), pdf);
+    expect(getReceiptCosting).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending_verification', 'rejected'] as const)('does not email an unapproved %s payment', async (status) => {
+    receiptPayment.paymentStatus = status;
+    await issueGcashReceipt(receiptPayment);
+    expect(sendPaymentVerifiedEmail).not.toHaveBeenCalled();
+  });
+
+  it('keeps the paid record and downloadable receipt if email delivery throws', async () => {
+    vi.mocked(sendPaymentVerifiedEmail).mockRejectedValue(new Error('Email unavailable'));
+    await expect(issueGcashReceipt(receiptPayment)).resolves.toBeUndefined();
+    expect(sendPaymentVerifiedEmail).toHaveBeenCalledOnce();
+    expect(receiptPayment.paymentStatus).toBe('paid');
+    expect(receiptPayment.receiptKey).toMatch(/^receipts\//);
+  });
+
+  it('does not send a receipt email without a valid PDF attachment', async () => {
+    vi.mocked(generateReceiptPdf).mockRejectedValue(new Error('PDF unavailable'));
+    await issueGcashReceipt(receiptPayment);
+    expect(sendPaymentVerifiedEmail).not.toHaveBeenCalled();
+  });
+
+  it('skips email when the customer has no email address', async () => {
+    mockUserFindById.mockResolvedValue({ firstName: 'Test', lastName: 'Customer' });
+    await issueGcashReceipt(receiptPayment);
+    expect(sendPaymentVerifiedEmail).not.toHaveBeenCalled();
+    expect(receiptPayment.save).toHaveBeenCalled();
   });
 });

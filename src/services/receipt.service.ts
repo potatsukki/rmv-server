@@ -2,6 +2,7 @@ import React from 'react';
 import { renderToBuffer } from '@react-pdf/renderer';
 import { logger } from '../utils/logger.js';
 import { ReceiptDocument } from './receipt.document.js';
+import type { ReceiptCosting } from './receipt-costing.js';
 
 export interface ReceiptData {
   receiptNumber: string;
@@ -22,6 +23,9 @@ export interface ReceiptData {
   totalPaid: number;
   totalOutstanding: number;
   cashierSignatureUrl?: string;
+  costing?: ReceiptCosting;
+  /** Used only for local previews, never set on issued receipts. */
+  preview?: boolean;
 }
 
 /**
