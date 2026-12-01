@@ -31,6 +31,7 @@ import type {
   DeclinePaymentInput,
 } from './payments.validation.js';
 import type { Types } from 'mongoose';
+import { getReceiptCosting } from '../../services/receipt-costing.js';
 
 // ── Receipt PDF helper — generate, upload to R2, return key ──
 
@@ -353,6 +354,7 @@ export async function verifyPayment(
     verifiedByName: verifier ? `${verifier.firstName} ${verifier.lastName}` : 'System',
     verifiedAt: payment.verifiedAt!,
     totalProjectCost: plan.totalAmount,
+    costing: await getReceiptCosting(plan),
     totalPaid,
     totalOutstanding: Math.max(0, plan.totalAmount - totalPaid),
     cashierSignatureUrl,
@@ -716,21 +718,37 @@ export async function issueGcashReceipt(payment: import('../../models/Payment.js
   const booking = payment.bookingId ? await Appointment.findById(payment.bookingId) : null;
   const plan = payment.projectId ? await PaymentPlan.findOne({ 'stages.stageId': payment.stageId }) : null;
   const totalPaid = plan ? plan.stages.reduce((sum, stage) => sum + stage.amountPaid + stage.creditApplied, 0) : payment.amountPaid;
+  const stageLabel = booking ? 'Ocular Visit Fee' : plan?.stages.find((stage) => stage.stageId === payment.stageId)?.label || 'Payment';
   const receiptNumber = await generateNextReceiptNumber();
   const receipt = await generateAndUploadReceipt({
     receiptNumber, customerName: customer ? `${customer.firstName} ${customer.lastName}` : 'Customer',
     customerEmail: customer?.email || '', customerAddress: '',
     projectTitle: project?.title || `Booking ${booking?.appointmentNumber || payment.bookingId}`,
-    stageName: booking ? 'Ocular Visit Fee' : plan?.stages.find((stage) => stage.stageId === payment.stageId)?.label || 'Payment', amountPaid: payment.amountPaid,
+    stageName: stageLabel, amountPaid: payment.amountPaid,
     paymentMethod: payment.method, referenceNumber: payment.referenceNumber, creditApplied: 0, excessCredit: 0,
     verifiedByName: verifier ? `${verifier.firstName} ${verifier.lastName}` : 'Cashier', verifiedAt: payment.verifiedAt!,
     totalProjectCost: plan?.totalAmount || payment.amountRequired || payment.amountPaid, totalPaid,
+    costing: plan && !booking ? await getReceiptCosting(plan) : undefined,
     totalOutstanding: plan ? Math.max(0, plan.totalAmount - totalPaid) : 0,
     cashierSignatureUrl: payment.cashierSignatureKey ? await generateDownloadUrl(payment.cashierSignatureKey) : undefined,
   });
   payment.receiptNumber = receiptNumber;
   if (receipt.key) payment.receiptKey = receipt.key;
   await payment.save();
+  // Use the same PDF as the saved receipt, only after approval. Email failure must not undo payment.
+  if (payment.paymentStatus === 'paid' && customer?.email && receipt.buffer.length > 0) {
+    try {
+      await sendPaymentVerifiedEmail(customer.email, {
+        amount: formatCurrency(payment.amountPaid),
+        stageLabel,
+        receiptNumber,
+        projectId: payment.projectId?.toString(),
+        paymentStageId: payment.stageId,
+      }, receipt.buffer);
+    } catch (error) {
+      logger.error('Approved payment receipt email failed', { paymentId: payment._id.toString(), error });
+    }
+  }
 }
 
 // ── Customer: Payment History (all payments) ──
@@ -1268,6 +1286,7 @@ export async function recordCashPayment(
     verifiedByName: cashVerifier ? `${cashVerifier.firstName} ${cashVerifier.lastName}` : 'Cashier',
     verifiedAt: payment.verifiedAt!,
     totalProjectCost: plan.totalAmount,
+    costing: await getReceiptCosting(plan),
     totalPaid: cashTotalPaid,
     totalOutstanding: Math.max(0, plan.totalAmount - cashTotalPaid),
   });
