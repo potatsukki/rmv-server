@@ -1151,21 +1151,24 @@ async function scheduleProjectOcularLocked(
 
   const customerId = project.customerId.toString();
   const projectSalesStaffId = project.salesStaffId.toString();
-  // Another sales staff member may take the visit; the project itself stays with its own staff.
-  // prepareProjectOcularSchedule checks the chosen person is an active sales staff member who is
-  // free for the visit's busy time: from leaving the shop until back, from the site's route.
+  // The project's own sales staff always takes the ocular visit. Only an appointment agent (or an
+  // admin) can hand it to someone else afterwards, from the appointment (reassignAppointmentSales).
+  // prepareProjectOcularSchedule checks they are free for the visit's busy time: from leaving the
+  // shop until back, from the site's route.
+  if (input.salesStaffId && input.salesStaffId !== projectSalesStaffId) {
+    throw AppError.badRequest('The project\'s own sales staff takes the ocular visit. An appointment agent can reassign it after it is scheduled.');
+  }
   const ocularSite = await resolveOcularVisitData(AppointmentType.OCULAR, input.formattedAddress, input.customerLocation);
   const salesStaffId = await prepareProjectOcularSchedule({
     customerId,
     date: input.date,
     slotCode: input.slotCode,
-    salesStaffId: input.salesStaffId || projectSalesStaffId,
+    salesStaffId: projectSalesStaffId,
     consultationDate: sourceAppointment?.date,
     locks,
     lockedBy: actorId,
     route: ocularSite ? { travelDurationMinutes: ocularSite.travelDurationMinutes, distanceKm: ocularSite.distanceKm } : undefined,
   });
-  const ocularDelegated = salesStaffId !== projectSalesStaffId;
   const ocularFeePending = Boolean(ocularSite && !ocularSite.ocularFeeBreakdown.isWithinNCR && ocularSite.ocularFee > 0);
   if (ocularSite?.formattedAddress) project.siteAddress = ocularSite.formattedAddress;
 
@@ -1206,7 +1209,6 @@ async function scheduleProjectOcularLocked(
       slotCode: input.slotCode,
       ocularFeePending,
       ocularStaffId: salesStaffId,
-      ocularDelegated,
     },
     ipAddress: ip,
     userAgent: ua,

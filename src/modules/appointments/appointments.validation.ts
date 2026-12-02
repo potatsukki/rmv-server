@@ -123,10 +123,17 @@ export const availableSlotsQuerySchema = z.object({
   flow: z.literal('customer_booking').optional(),
   /** Staff only: show the days this sales staff member is free (e.g. a project's ocular visit). */
   salesStaffId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  /** Staff only, ocular: the project being scheduled, so its customer's own appointments are left out too. */
+  projectId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
   /** Ocular only: the pinned site's one-way drive (minutes) and route km, so only its busy time counts. */
   travelMinutes: z.coerce.number().int().min(0).max(600).optional(),
   distanceKm: z.coerce.number().min(0).max(1000).optional(),
 });
+
+/** Staff: every day of a month, summarised from the same availability as /slots. */
+export const availableDaysQuerySchema = availableSlotsQuerySchema
+  .omit({ date: true, flow: true })
+  .extend({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/) });
 
 export const appointmentQueueQuerySchema = z.object({
   status: z.string().max(120).trim().optional(),
@@ -150,6 +157,7 @@ export type RecordOcularFeeInput = z.infer<typeof recordOcularFeeSchema>;
 export type SubmitOcularFeeProofInput = z.infer<typeof submitOcularFeeProofSchema>;
 export type DeclineOcularFeeInput = z.infer<typeof declineOcularFeeSchema>;
 export type AvailableSlotsQuery = z.infer<typeof availableSlotsQuerySchema>;
+export type AvailableDaysQuery = z.infer<typeof availableDaysQuerySchema>;
 export type AppointmentQueueQuery = z.infer<typeof appointmentQueueQuerySchema>;
 
 // ── Customer Site Details (pre-visit info) ──

@@ -230,15 +230,19 @@ describe.runIf(Boolean(MONGO_URI))('project ocular flow on a real database (PRJ-
 
   /**
    * Schedules the ocular, travels, fills and submits the ocular report. The project's own sales
-   * staff schedules it; with ocularStaffId another sales staff member takes the visit and the report.
+   * staff schedules it (always taking it themselves); with ocularStaffId an appointment agent then
+   * hands the visit to another sales staff member, who takes the visit and the report.
    */
   async function runOcularVisit(projectId: string, options: { qaSameDay?: boolean; ocularStaffId?: string } = {}) {
     const visitStaffId = options.ocularStaffId || salesId;
     await projects.scheduleProjectOcular(projectId, {
       date: '2026-11-16', slotCode: '09:00', ...SITE,
-      ...(options.ocularStaffId ? { salesStaffId: options.ocularStaffId } : {}),
     } as never, salesId, [Role.SALES_STAFF]);
     const ocularId = String((await Project.findById(projectId).lean())!.ocularAppointmentId);
+    if (options.ocularStaffId) {
+      const agentId = String((await createUser(`agent-${Date.now()}@example.test`, [Role.APPOINTMENT_AGENT]))._id);
+      await appointments.reassignAppointmentSales(ocularId, { salesStaffId: options.ocularStaffId, reason: 'Project staff unavailable' }, agentId, [Role.APPOINTMENT_AGENT]);
+    }
     // What the old rules allowed in QA: the ocular on Nov 13, 9 AM, the consultation's own date and time.
     if (options.qaSameDay) await Appointment.updateOne({ _id: ocularId }, { $set: { date: '2026-11-13', slotCode: '09:00' } });
 
@@ -325,18 +329,23 @@ describe.runIf(Boolean(MONGO_URI))('project ocular flow on a real database (PRJ-
     expect(await listedIds(salesId)).not.toContain(ocularId);
   });
 
-  it('refuses an ocular staff member who already has an appointment at that time', async () => {
+  it('refuses another ocular staff, and the project staff when they already have an appointment at that time', async () => {
     const otherSalesId = String((await createUser('salesstaff02@example.test', [Role.SALES_STAFF]))._id);
     const otherCustomer = await createUser('customer02@example.test', [Role.CUSTOMER]);
     const { consultationId, reportId } = await completeConsultation();
     const projectId = await createProjectWithContract(consultationId, reportId);
-    await Appointment.create({
-      customerId: otherCustomer._id, type: AppointmentType.OFFICE, date: '2026-11-16', slotCode: '09:00',
-      status: AppointmentStatus.CONFIRMED, salesStaffId: otherSalesId, bookedBy: otherCustomer._id,
-    });
 
+    // Only an appointment agent can hand the visit to someone else (after it is scheduled).
     await expect(projects.scheduleProjectOcular(projectId, {
       date: '2026-11-16', slotCode: '09:00', ...SITE, salesStaffId: otherSalesId,
+    } as never, salesId, [Role.SALES_STAFF])).rejects.toThrow('appointment agent can reassign');
+
+    await Appointment.create({
+      customerId: otherCustomer._id, type: AppointmentType.OFFICE, date: '2026-11-16', slotCode: '09:00',
+      status: AppointmentStatus.CONFIRMED, salesStaffId: salesId, bookedBy: otherCustomer._id,
+    });
+    await expect(projects.scheduleProjectOcular(projectId, {
+      date: '2026-11-16', slotCode: '09:00', ...SITE,
     } as never, salesId, [Role.SALES_STAFF])).rejects.toThrow('Already has an appointment at this time');
     expect(await Appointment.countDocuments({ type: AppointmentType.OCULAR })).toBe(0);
   });
