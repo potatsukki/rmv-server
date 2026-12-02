@@ -113,14 +113,21 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     return lead ? String(lead) : null;
   };
 
-  it('keeps a paid project waiting while everyone is in the workshop or on leave, then gives it the lead whose project reaches Quality Check', async () => {
+  it('reserves a paid project for the busy lead when nobody is free (nearest deadline), then starts it when their project reaches Quality Check', async () => {
     const ana = await fabricator('ana');
     await fabricator('ben', { availabilityStatus: StaffAvailabilityStatus.ON_LEAVE });
     const p1 = await inFabrication('PRJ-2026-00001', ana, FabricationStatus.FINISHING);
     const { id: p2 } = await waitingForTeam('PRJ-2026-00002', new Date('2026-11-25T02:00:00Z'));
 
+    // 2026-12-02: reserved at once for Ana (she is busy, so it waits for her).
+    await expect(autoAssignWaitingFabricationProjects('test')).resolves.toBe(1);
+    expect(await leadOf(p2)).toBe(ana);
+    expect((await Project.findById(p2))?.status).toBe(ProjectStatus.PAYMENT_PENDING);
+    const audit = await AuditLog.findOne({ action: AuditAction.FABRICATION_ASSIGNED, targetId: p2 }).lean();
+    expect(audit?.actorId).toBeUndefined();
+    expect(audit?.details).toMatchObject({ automatic: true, reason: 'nearest_deadline', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'finishing' });
+    expect(audit?.details).toMatchObject({ fabricationUpdatesUnlocked: false, waitingForProjectNumber: 'PRJ-2026-00001' });
     await expect(autoAssignWaitingFabricationProjects('test')).resolves.toBe(0);
-    expect(await leadOf(p2)).toBeNull();
 
     await createFabricationUpdate({ projectId: p1, status: FabricationStatus.QUALITY_CHECK, notes: 'Checked' }, ana, [Role.FABRICATION_STAFF]);
 
@@ -130,9 +137,6 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     expect(assigned?.status).toBe(ProjectStatus.FABRICATION);
     expect(assigned?.fabricationAutoAssignedAt).toBeInstanceOf(Date);
     expect(assigned?.estimatedCompletionDate).toBeInstanceOf(Date);
-    const audit = await AuditLog.findOne({ action: AuditAction.FABRICATION_ASSIGNED, targetId: p2 }).lean();
-    expect(audit?.actorId).toBeUndefined();
-    expect(audit?.details).toMatchObject({ automatic: true, reason: 'nearest_completion', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'quality_check' });
     expect(vi.mocked(createAndSendNotification).mock.calls.some(([userId, , title]) => String(userId) === ana && title === 'Auto-assigned as Lead')).toBe(true);
     expect(vi.mocked(notifyUsers).mock.calls.some(([, , title]) => title === 'Fabrication Team Assigned Automatically')).toBe(true);
 
@@ -180,8 +184,16 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
 
     await recordCashPayment(stageId, 500, cashierId);
 
-    expect(await leadOf(id)).toBeNull();
+    // 2026-12-02: reserved for Ana (nearest deadline); it starts when her project frees her.
+    expect(await leadOf(id)).toBe(ana);
     expect((await Project.findById(id))?.status).toBe(ProjectStatus.PAYMENT_PENDING);
+    expect(vi.mocked(notifyUsers).mock.calls.some(([recipients, , title]) => title === 'Fabrication Team Assigned Automatically'
+      && recipients.map(String).includes(engineerId))).toBe(true);
+
+    // A second paid project: Ana already has her next project, so this one waits in line.
+    const second = await waitingForTeam('PRJ-2026-00007');
+    await recordCashPayment(second.stageId, 500, cashierId);
+    expect(await leadOf(second.id)).toBeNull();
     expect(vi.mocked(notifyUsers).mock.calls.some(([recipients, , title]) => title === 'Waiting for a Fabricator'
       && recipients.map(String).includes(engineerId))).toBe(true);
   });

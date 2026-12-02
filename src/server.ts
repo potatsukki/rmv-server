@@ -99,7 +99,7 @@ async function startServer(): Promise<void> {
       }
     });
 
-    // Boot + every minute: deadlines enter the configured Manila-day window without a stage update.
+    // Boot + every minute: the engineer's Manila target date arrives without a stage update.
     // Also catches cancelled projects, leave and team changes. Paid reservations retain priority.
     stopFabricationAutoAssignJob = await startFabricationSchedule();
 

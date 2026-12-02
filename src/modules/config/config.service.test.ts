@@ -27,7 +27,6 @@ import {
   listConfigVersions,
   previewConfigImpact,
   rollbackConfigVersion,
-  getFabricatorNearDeadlineDays,
   upsertConfig,
 } from './config.service.js';
 import { AuditAction } from '../../utils/constants.js';
@@ -46,23 +45,9 @@ function buildVersion(id: string, value: unknown, iso: string) {
 }
 
 describe('config.service phase3 safeguards', () => {
-  it.each([0, 3, 30])('accepts a %i-day window and reconciles after saving it', async (value) => {
-    mockConfigFindOne.mockResolvedValueOnce(null);
-    mockConfigUpdate.mockResolvedValueOnce({ _id: 'cfg-1', value });
-    await expect(upsertConfig('fabricator_near_deadline_days', { value }, 'admin')).resolves.toMatchObject({ value });
-  });
-
-  it.each([-1, 31, 1.5, NaN, '3'])('rejects invalid near-deadline days %s before saving', async (value) => {
-    mockConfigFindOne.mockResolvedValueOnce(null);
-    await expect(upsertConfig('fabricator_near_deadline_days', { value }, 'admin')).rejects.toThrow('whole number from 0 to 30');
+  it('rejects the retired advance-day setting instead of changing engineer-based availability', async () => {
+    await expect(upsertConfig('fabricator_near_deadline_days', { value: 3 }, 'admin')).rejects.toThrow("engineer's target completion date");
     expect(mockConfigUpdate).not.toHaveBeenCalled();
-  });
-
-  it('uses 3 by default and preserves zero as a valid setting', async () => {
-    mockConfigFindOne.mockResolvedValueOnce(null).mockResolvedValueOnce({ value: 0 }).mockResolvedValueOnce({ value: 31 });
-    expect(await getFabricatorNearDeadlineDays()).toBe(3);
-    expect(await getFabricatorNearDeadlineDays()).toBe(0);
-    expect(await getFabricatorNearDeadlineDays()).toBe(3);
   });
 
   afterEach(() => {

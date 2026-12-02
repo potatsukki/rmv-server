@@ -160,6 +160,55 @@ export function formatOcularBusyWindow(visit: ScheduledVisit): string | null {
   return window ? `${formatMinutesLabel(window.start)}–${formatMinutesLabel(window.end)}` : null;
 }
 
+/** A visit's busy time as labels ("8:15 AM" to "1:00 PM"), or nulls when it takes the whole day. */
+export function staffBusyLabels(visit: ScheduledVisit): { busyFrom: string | null; busyUntil: string | null } {
+  const window = staffBusyWindow(visit);
+  return window
+    ? { busyFrom: formatMinutesLabel(window.start), busyUntil: formatMinutesLabel(window.end) }
+    : { busyFrom: null, busyUntil: null };
+}
+
+/**
+ * Why one sales staff member can't take a new visit at a time (Schedule Ocular dialog): the
+ * clashing appointment's busy time and the new visit's own, both from staffBusyWindow.
+ */
+export interface StaffBusyReason {
+  type: string;
+  slotCode: string;
+  /** The clashing appointment's busy time; null when it takes the whole day (ocular with no site pin). */
+  busyFrom: string | null;
+  busyUntil: string | null;
+  /** The new visit's own busy time at this slot (prep at the shop until back); null when unknown. */
+  needsFrom: string | null;
+  needsUntil: string | null;
+  /** The other appointment starts first, so the staff is not back yet when the new visit needs them. */
+  busyFirst: boolean;
+}
+
+export function staffBusyReason(existing: ScheduledVisit, incoming: ScheduledVisit): StaffBusyReason {
+  const busy = staffBusyWindow(existing);
+  const needs = staffBusyLabels(incoming);
+  const needsWindow = staffBusyWindow(incoming);
+  return {
+    type: String(existing.type ?? AppointmentType.OFFICE),
+    slotCode: String(existing.slotCode ?? ''),
+    ...staffBusyLabels(existing),
+    needsFrom: needs.busyFrom,
+    needsUntil: needs.busyUntil,
+    busyFirst: !busy || !needsWindow || busy.start <= needsWindow.start,
+  };
+}
+
+/** Earliest busy time first; a visit that takes the whole day comes first. */
+export function byBusyStart<T extends ScheduledVisit>(visits: T[]): T[] {
+  const start = (visit: T) => staffBusyWindow(visit)?.start ?? Number.NEGATIVE_INFINITY;
+  return [...visits].sort((a, b) => {
+    const startA = start(a);
+    const startB = start(b);
+    return startA === startB ? 0 : startA < startB ? -1 : 1;
+  });
+}
+
 export interface OcularSchedule {
   /** Raw route estimate (no traffic), as saved. */
   travelMinutes: number;

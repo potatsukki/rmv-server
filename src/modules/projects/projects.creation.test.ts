@@ -61,7 +61,7 @@ vi.mock('../uploads/upload.service.js', () => ({
   generateDownloadUrl: vi.fn(), verifyFileExists: vi.fn(),
 }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
-vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn(), getFabricatorNearDeadlineDays: async () => 3 }));
+vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn() }));
 vi.mock('./design-fee.service.js', () => ({
   openDesignFee: mocks.openDesignFee,
   markDesignFeeNotCharged: vi.fn(),
@@ -95,6 +95,7 @@ vi.mock('./fabrication-auto-assign-trigger.js', () => ({ triggerFabricationAutoA
 
 import { assignDeliveryCrew, assignEngineers, assignFabricationStaff, autoAssignFabricationLead, autoSendOcularProjectForReview, confirmInstallation, createProject, finalizeOcularProject, listFabricationStaffWorkload, markOcularDone, scheduleProjectOcular, selectPaymentPlan, transitionProject, updateFabricationAssistants, uploadSignedContract, updateProject } from './projects.service.js';
 import { verifyFileExists } from '../uploads/upload.service.js';
+import { scheduleProjectOcularSchema } from './projects.validation.js';
 import { createAndSendNotification, notifyUsers } from '../notifications/socket.service.js';
 import { AppointmentStatus, AuditAction, ContractStatus, DeliveryType, ProjectStatus, Role, StaffAvailabilityStatus } from '../../utils/constants.js';
 
@@ -1462,18 +1463,14 @@ describe('scheduleProjectOcular', () => {
     ]);
   });
 
-  it('always gives the ocular visit to the project own sales staff; another staff is refused', async () => {
+  it('always gives the ocular visit to the project own sales staff; a staff sent by an old client is ignored', async () => {
     const otherStaffId = 'dddddddddddddddddddddddd';
     mocks.resolveOcularVisitData.mockResolvedValue({ ...siteData, travelDurationMinutes: 55 });
 
+    // No staff choice (2026-12-02): the request schema strips it, and the service never reads it.
+    expect(scheduleProjectOcularSchema.parse({ ...visit, salesStaffId: otherStaffId })).not.toHaveProperty('salesStaffId');
     // Only an appointment agent can hand the visit to someone else, after it is scheduled.
-    await expect(scheduleProjectOcular('project-1', { ...visit, salesStaffId: otherStaffId }, actorId, [Role.SALES_STAFF]))
-      .rejects.toThrow('appointment agent can reassign');
-    expect(mocks.prepareOcularSchedule).not.toHaveBeenCalled();
-    expect(mocks.appointmentCreate).not.toHaveBeenCalled();
-
-    // Sending the project's own staff (what the dialog does) works, and their busy time uses the route.
-    await scheduleProjectOcular('project-1', { ...visit, salesStaffId: actorId }, actorId, [Role.SALES_STAFF]);
+    await scheduleProjectOcular('project-1', { ...visit, salesStaffId: otherStaffId } as never, actorId, [Role.SALES_STAFF]);
     expect(mocks.prepareOcularSchedule).toHaveBeenCalledWith(expect.objectContaining({
       salesStaffId: actorId,
       route: { travelDurationMinutes: 55, distanceKm: 40 },

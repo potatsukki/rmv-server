@@ -84,10 +84,9 @@ export const createProjectSchema = z.object({
   path: ['customerId'],
 });
 
-export const scheduleProjectOcularSchema = ocularVisitSchema.extend({
-  // Who goes to the site. Left out, the project's own sales staff takes the visit.
-  salesStaffId: z.string().regex(/^[a-f\d]{24}$/i, 'Invalid sales staff ID').optional(),
-});
+// No staff choice (2026-12-02): the project's own sales staff (the appointment's) takes the visit;
+// an appointment agent reassigns it afterwards. An old client's extra salesStaffId is stripped.
+export const scheduleProjectOcularSchema = ocularVisitSchema;
 
 export const finalizeOcularProjectSchema = createProjectSchema.refine((input) => !input.ocularVisit, {
   message: 'The ocular visit is already scheduled',

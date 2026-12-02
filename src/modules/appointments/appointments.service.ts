@@ -43,7 +43,7 @@ import {
 import { synchronizeConsultationAttendanceByTime } from './consultation-attendance-automation.js';
 import { acquireCustomerScheduleLock, acquireSalesDayLock, withSalesDayLocks, type SalesDayLocks } from './sales-day-lock.js';
 import { assertCustomerScheduleFree, getCustomerBookedSlots, CUSTOMER_TIME_FREEING_STATUSES, type CustomerSlotBooking } from './customer-schedule-conflict.js';
-import { slotsOverlap } from '../scheduling/travel-time.js';
+import { byBusyStart, slotsOverlap, staffBusyLabels, staffBusyReason } from '../scheduling/travel-time.js';
 import type {
   RequestAppointmentInput,
   AgentCreateAppointmentInput,
@@ -687,7 +687,7 @@ async function loadSlotAvailability(dates: string[], appointmentId?: string, onl
       date: dateFilter,
       status: { $nin: SALES_SLOT_FREEING_STATUSES },
       ...(appointmentId ? { _id: { $ne: appointmentId } } : {}),
-    }).select('salesStaffId customerId date status slotCode type travelDurationMinutes distanceKm').lean() : [],
+    }).select('appointmentNumber salesStaffId customerId date status slotCode type travelDurationMinutes distanceKm').lean() : [],
   ]);
   const appointmentsByDate = new Map<string, typeof appointments>();
   for (const appointment of appointments) {
@@ -712,7 +712,7 @@ function slotCapacity(
     .filter((entry) => entry.unavailableDates?.includes(dateStr))
     .map((entry) => String(entry.salesStaffId)));
   const eligibleIds = new Set(snapshot.salesStaffIds.filter((id) => !unavailableIds.has(id)));
-  if (eligibleIds.size === 0) return { available: false, remaining: 0, salesStaffIds: [] as string[] };
+  if (eligibleIds.size === 0) return { available: false, remaining: 0, salesStaffIds: [] as string[], staffConflicts: [] };
 
   // A sales staff member is taken when one of their appointments on this date clashes with the
   // new one (appointmentsConflict): their busy times overlap. An ocular visit keeps its staff away
@@ -735,8 +735,17 @@ function slotCapacity(
     ? 0
     : staffNeededForUnassigned(scheduledAppointments.filter((appointment) => !appointment.salesStaffId));
   const remaining = Math.max(0, eligibleIds.size - assignedStaffIds.size - awaitingAssignment);
+  // The one staff member's own clashing appointments, earliest first, so a lookup can say why.
+  const staffConflicts = onlySalesStaffId
+    ? byBusyStart(scheduledAppointments.filter((appointment) => appointment.salesStaffId?.toString() === onlySalesStaffId))
+    : [];
 
-  return { available: remaining > 0, remaining, salesStaffIds: [...eligibleIds].filter((id) => !assignedStaffIds.has(id)) };
+  return {
+    available: remaining > 0,
+    remaining,
+    salesStaffIds: [...eligibleIds].filter((id) => !assignedStaffIds.has(id)),
+    staffConflicts,
+  };
 }
 
 async function assertSlotAvailable(
@@ -971,6 +980,18 @@ export async function getAvailableSlots(
     BlockedSlot.find({ date, type }).select('slotCode').lean(),
   ]);
   const blockedCodes = new Set(blockedSlots.map((slot) => slot.slotCode));
+  // With salesStaffId (staff only), that staff member's own schedules on this date, so the
+  // Schedule Ocular dialog can show why a time is taken. Numbers and times only, no customer.
+  const staffSchedule = salesStaffId
+    ? byBusyStart((snapshot.appointmentsByDate.get(date) ?? []).filter((appointment) =>
+      appointment.salesStaffId?.toString() === salesStaffId && holdsStaffTime(appointment)))
+      .map((appointment) => ({
+        appointmentNumber: appointment.appointmentNumber,
+        type: appointment.type,
+        slotCode: appointment.slotCode,
+        ...staffBusyLabels(appointment),
+      }))
+    : undefined;
   const slots = SLOT_CODES.map((slotCode) => {
     const time = formatSlotTime(slotCode);
     const customerBooking = customerBookedSlots.get(slotCode);
@@ -983,15 +1004,19 @@ export async function getAvailableSlots(
       return { slotCode, time, available: false, remaining: 0, blocked: false };
     }
     const blocked = blockedCodes.has(slotCode);
-    const capacity = blocked
-      ? { available: false, remaining: 0 }
-      : slotCapacity(snapshot, date, slotCode, type, salesStaffId, route);
+    const capacity = blocked ? undefined : slotCapacity(snapshot, date, slotCode, type, salesStaffId, route);
+    const available = Boolean(capacity?.available);
+    // The staff member's clashing appointment that takes this time (earliest first).
+    const clash = available ? undefined : capacity?.staffConflicts[0];
     return {
       slotCode,
       time,
-      available: capacity.available && !blocked,
-      remaining: capacity.remaining,
+      available,
+      remaining: capacity?.remaining ?? 0,
       blocked,
+      ...(clash ? {
+        staffBusy: { appointmentNumber: clash.appointmentNumber, ...staffBusyReason(clash, { type, slotCode, ...route }) },
+      } : {}),
     };
   });
 
@@ -1003,6 +1028,7 @@ export async function getAvailableSlots(
     slots: latestTime && latestTime !== elapsedThrough
       ? slots.map((slot) => slot.slotCode <= latestTime ? { ...slot, available: false, remaining: 0 } : slot)
       : slots,
+    ...(staffSchedule ? { staffSchedule } : {}),
   };
 }
 
