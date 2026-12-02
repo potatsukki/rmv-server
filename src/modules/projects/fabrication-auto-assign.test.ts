@@ -68,6 +68,13 @@ beforeEach(() => {
 });
 
 describe('pickAutoAssignLead', () => {
+  it('names the eligible project with the earliest deadline, regardless of stage or progress', () => {
+    const early = { ...qcProject, _id: 'early', currentStage: FabricationStatus.FABRICATION, progressPercent: 10, estimatedCompletionDate: new Date('2026-11-21') };
+    const later = { ...qcProject, _id: 'later', progressPercent: 95, estimatedCompletionDate: new Date('2026-12-01') };
+    const finishing = member({ teamStatus: 'finishing', activeProjects: [later, qcProject, early] });
+    expect(pickAutoAssignLead([finishing])?.reason).toMatchObject({ kind: 'nearest_completion', fromProject: { _id: 'early', estimatedCompletionDate: early.estimatedCompletionDate } });
+  });
+
   it('takes the first free fabricator from the sorted workload list', () => {
     const free = member({ _id: 'free' });
     const finishing = member({ _id: 'finishing', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject] });
@@ -79,7 +86,7 @@ describe('pickAutoAssignLead', () => {
     const finishing = member({ _id: 'finishing', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject] });
     expect(pickAutoAssignLead([away, finishing])).toEqual({
       member: finishing,
-      reason: { kind: 'nearest_completion', fromProject: { _id: 'p-qc', projectNumber: 'PRJ-2026-00051', title: 'Gate', stage: 'quality_check' } },
+      reason: { kind: 'nearest_completion', fromProject: { _id: 'p-qc', projectNumber: 'PRJ-2026-00051', title: 'Gate', stage: 'quality_check', estimatedCompletionDate: null } },
     });
   });
 

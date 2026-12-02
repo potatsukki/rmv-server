@@ -52,7 +52,7 @@ async function diagnoseFabricationOverlap() {
     ? `: ${waiting.map((project) => project.projectNumber ?? String(project._id)).join(', ')}` : ''}.`);
 
   // Reserved teams: a lead chosen before the start. Unpaid ones make nobody busy; a paid one waits
-  // for its lead and starts when the lead's workshop project reaches Quality Check.
+  // for its lead and starts when the lead's workshop project enters the configured deadline window or reaches Quality Check.
   const reserved = await Project.find({ status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: { $ne: null } })
     .select('projectNumber fabricationLeadId').lean();
   const paid = await paidProjectIds(reserved.map((project) => project._id));
@@ -65,7 +65,7 @@ async function diagnoseFabricationOverlap() {
     const leadId = String(project.fabricationLeadId);
     const [blocking] = await findWorkshopConflicts(String(project._id), [leadId]);
     console.log(`Info: ${project.projectNumber ?? String(project._id)} is paid and waits for its lead ${reservedLeads.get(leadId) || leadId}${blocking
-      ? `, who is on ${blocking.projectNumber ?? blocking.projectId} until it reaches Quality Check.`
+      ? `, who is on ${blocking.projectNumber ?? blocking.projectId} until it enters the configured deadline window or reaches Quality Check.`
       : ', who is free now: it starts on the next minute sweep.'}`);
   }
 

@@ -42,7 +42,8 @@ import type { IProject } from '../../models/Project.js';
 import type { SlotCode } from '../../utils/constants.js';
 import { v4 as uuidv4 } from 'uuid';
 import { PaymentStageStatus } from '../../utils/constants.js';
-import { getInstallmentConfig } from '../config/config.service.js';
+import { getInstallmentConfig, getFabricatorNearDeadlineDays } from '../config/config.service.js';
+import { deadlineFreeFrom, deadlineTime } from './fabrication-deadline.js';
 import { describeDeliveryFee } from '../delivery/delivery-rates.js';
 import { applyFeeCreditsToNewPlans, markDesignFeeNotCharged } from './design-fee.service.js';
 import { generateProjectNumber } from '../../utils/projectNumber.js';
@@ -1422,6 +1423,7 @@ export async function updateProject(
     userAgent: ua,
   });
 
+  if (input.estimatedCompletionDate !== undefined) await triggerFabricationAutoAssign('deadline_changed');
   return project;
 }
 
@@ -2404,14 +2406,16 @@ async function assertFabricationTeamAssignable(project: { _id: Types.ObjectId; s
 /** Why the system picked this lead: free now, or their project reached Quality Check first. */
 export type FabricationAutoAssignReason =
   | { kind: 'free' }
-  | { kind: 'nearest_completion'; fromProject: { _id: string; projectNumber?: string; title?: string; stage?: string | null } };
+  | { kind: 'nearest_completion'; fromProject: { _id: string; projectNumber?: string; title?: string; stage?: string | null; estimatedCompletionDate?: Date | string | null } };
 
 const stageText = (stage?: string | null) => (stage ? stage.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()) : 'Quality Check');
 
 function autoAssignReasonText(reason: FabricationAutoAssignReason) {
   if (reason.kind === 'free') return 'they were free';
   const from = reason.fromProject;
-  return `${from.projectNumber || from.title || 'their current project'} reached ${stageText(from.stage)}`;
+  return from.estimatedCompletionDate
+    ? `${from.projectNumber || from.title || 'their current project'} qualifies for the next project (deadline ${readableDay(manilaToday(new Date(from.estimatedCompletionDate)))})`
+    : `${from.projectNumber || from.title || 'their current project'} reached ${stageText(from.stage)}`;
 }
 
 type ProjectDocument = HydratedDocument<IProject>;
@@ -2446,7 +2450,7 @@ async function finishFabricationTeamAssignment(
   }
   const fabricationUpdatesUnlocked = project.status === ProjectStatus.FABRICATION;
   const waitingForText = start.waitingFor
-    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} reaches Quality Check.`
+    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} enters the configured deadline window or reaches Quality Check.`
     : null;
 
   try {
@@ -2473,6 +2477,7 @@ async function finishFabricationTeamAssignment(
           fromProjectId: automatic.fromProject._id,
           fromProjectNumber: automatic.fromProject.projectNumber,
           fromStage: automatic.fromProject.stage,
+          fromDeadline: automatic.fromProject.estimatedCompletionDate ?? null,
         } : {}),
       } : {}),
     },
@@ -2739,6 +2744,7 @@ export type FabricationTeamStatus = 'free' | 'finishing' | 'busy';
  * order the next project should go to them: free first, then the ones nearest completion.
  */
 export async function listFabricationStaffWorkload() {
+  const nearDeadlineDays = await getFabricatorNearDeadlineDays();
   const staff = await User.find({ roles: Role.FABRICATION_STAFF, isActive: true })
     .select('firstName lastName availabilityStatus availabilityNote')
     .sort({ firstName: 1, lastName: 1 })
@@ -2770,7 +2776,7 @@ export async function listFabricationStaffWorkload() {
   const paidReservationIds = await paidProjectIds(reservations.map((project) => project._id));
 
   // Stage of each active project's slowest part, and whether all of it reached Quality Check.
-  const progressByProject = await fabricationTrackProgress(projects);
+  const progressByProject = await fabricationTrackProgress(projects, { nearDeadlineDays });
 
   const members = staff.map((member) => {
     const memberId = member._id.toString();
@@ -2793,8 +2799,9 @@ export async function listFabricationStaffWorkload() {
         ...progress,
         nearCompletion,
         estimatedCompletionDate: project.estimatedCompletionDate ?? null,
+        freeFrom: deadlineFreeFrom(project.estimatedCompletionDate, nearDeadlineDays),
       }];
-    });
+    }).sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate));
     // When this person is free of workshop work: their lead / assistant projects finishing.
     const teamProjects = activeProjects.filter((project) => project.roles.some((role) => role !== 'delivery_crew'));
     const teamStatus: FabricationTeamStatus = !teamProjects.length
@@ -2849,30 +2856,29 @@ export async function listFabricationStaffWorkload() {
       lowestProgressPercent: lowestProgress,
       hasTeamProject: teamProjects.length > 0,
       teamStatus,
+      nearDeadlineDays,
       reservedProjects,
       /** A paid project reserved for them as lead waits: it is their next project, not the queue's. */
       hasPaidReservation: reservedProjects.some((project) => project.paid && project.role === 'lead'),
     };
   });
 
-  // Free for workshop work first; then the ones whose projects all reached Quality Check, nearest
-  // completion first (furthest along, then earliest target finish); then the busy ones who finish
-  // soonest (target finish, then furthest along); people on leave / unavailable last. Names stay in
-  // order within a group.
+  // Free → eligible (deadline window or Quality Check) → busy → away. Eligible and busy
+  // groups use their earliest team deadline, undated last; ties preserve the staff name order.
   const group = (member: typeof members[number]) => {
     if (member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable') return 3;
     return member.teamStatus === 'free' ? 0 : member.teamStatus === 'finishing' ? 1 : 2;
   };
-  const freeTime = (member: typeof members[number]) => (member.freeAt ? member.freeAt.getTime() : Number.POSITIVE_INFINITY);
+  const earliest = (member: typeof members[number]) => Math.min(...member.activeProjects
+    .filter((project) => project.roles.some((role) => role !== 'delivery_crew'))
+    .map((project) => deadlineTime(project.estimatedCompletionDate)));
   return members
     .map((member, index) => ({ member, index }))
     .sort((a, b) => {
       const byGroup = group(a.member) - group(b.member);
       if (byGroup) return byGroup;
-      const byProgress = b.member.lowestProgressPercent - a.member.lowestProgressPercent;
-      const byFinish = freeTime(a.member) - freeTime(b.member);
-      if (group(a.member) === 1) return byProgress || byFinish || a.index - b.index;
-      if (group(a.member) === 2) return byFinish || byProgress || a.index - b.index;
+      const byDeadline = earliest(a.member) - earliest(b.member);
+      if (group(a.member) === 1 || group(a.member) === 2) return byDeadline || a.index - b.index;
       return a.index - b.index;
     })
     .map(({ member }) => member);

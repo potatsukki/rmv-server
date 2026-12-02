@@ -6,6 +6,8 @@ import { AppError, ErrorCode } from '../../utils/appError.js';
 import { FabricationStatus, ProjectStatus } from '../../utils/constants.js';
 import { fabricationProgress, fabricationStageOrder, normalizeFabricationStatus } from '../../utils/fabricationLifecycle.js';
 import { acquireStaffLock, type SalesDayLocks } from '../appointments/sales-day-lock.js';
+import { getFabricatorNearDeadlineDays } from '../config/config.service.js';
+import { deadlineWithinWindow } from './fabrication-deadline.js';
 
 const TZ = 'Asia/Manila';
 
@@ -22,8 +24,9 @@ export const WORKSHOP_STATUSES = [ProjectStatus.FABRICATION];
 /**
  * Quality Check is the last workshop stage (on-site: QC → Installation → Done; shop: QC → Ready
  * for Delivery → Done). Once every part of a project has reached it, the project is "near
- * completion" and its fabricators can take the next project (panel note 2026-11-27). It is the
- * same stage that opens the delivery / installation date, on purpose.
+ * completion" and its fabricators can take the next project (panel note 2026-11-27). This
+ * stage qualifies independently of the configured deadline window.
+ * Delivery / installation date unlocks remain stage-based.
  */
 export const NEAR_COMPLETION_STAGE = FabricationStatus.QUALITY_CHECK;
 
@@ -36,7 +39,7 @@ export function stageIsNearCompletion(status: string | null | undefined, deliver
 }
 
 export interface FabricationTrackProgress {
-  /** Every track (each project item, or the project itself) reached Quality Check or later. */
+  /** Every track reached Quality Check or the project's deadline is within the configured window. */
   nearCompletion: boolean;
   /** Stage of the slowest track. */
   currentStage: FabricationStatus | null;
@@ -45,10 +48,12 @@ export interface FabricationTrackProgress {
   progressPercent: number;
 }
 
-type TrackedProject = { _id: unknown; status?: string; deliveryType?: string };
+type TrackedProject = { _id: unknown; status?: string; deliveryType?: string; estimatedCompletionDate?: Date | string | null };
 
 /** "What if" views of the tracks: before a delete or a new update is saved (no-overlap guard). */
 export interface TrackProgressOptions {
+  nearDeadlineDays?: number;
+  now?: Date;
   /** Leave these updates out, as if they were already deleted. */
   excludeUpdateIds?: unknown[];
   /** Read this as the newest update of one track, as if it were already posted. */
@@ -69,6 +74,8 @@ export async function fabricationTrackProgress(
   options: TrackProgressOptions = {},
 ): Promise<Map<string, FabricationTrackProgress>> {
   const started = projects.filter((project) => project.status === ProjectStatus.FABRICATION);
+  const days = options.nearDeadlineDays ?? (started.length ? await getFabricatorNearDeadlineDays() : 3);
+  const now = options.now ?? new Date();
   const ids = objectIds(started.map((project) => project._id));
   const excluded = objectIds(options.excludeUpdateIds || []);
   const [latest, items] = ids.length
@@ -110,7 +117,8 @@ export async function fabricationTrackProgress(
       .reduce((low, next) => (next.stageIndex < low.stageIndex ? next : low));
     result.set(projectId, {
       ...slowest,
-      nearCompletion: statuses.every((status) => stageIsNearCompletion(status, project.deliveryType)),
+      nearCompletion: statuses.every((status) => stageIsNearCompletion(status, project.deliveryType))
+        || deadlineWithinWindow(project.estimatedCompletionDate, days, now),
     });
   }
   return result;
@@ -151,7 +159,7 @@ export async function findWorkshopConflicts(projectId: string, staffIds: string[
     _id: { $ne: projectId },
     status: { $in: WORKSHOP_STATUSES },
     $or: [{ fabricationLeadId: { $in: ids } }, { fabricationAssistantIds: { $in: ids } }],
-  }).select('projectNumber title status deliveryType fabricationLeadId fabricationAssistantIds').lean();
+  }).select('projectNumber title status deliveryType estimatedCompletionDate fabricationLeadId fabricationAssistantIds').lean();
   if (!others.length) return [];
 
   const progress = await fabricationTrackProgress(others);
@@ -186,7 +194,7 @@ export async function assertFabricatorsFree(projectId: string, staffIds: string[
   if (!conflicts.length) return;
 
   throw AppError.badRequest(
-    `${conflicts.map((conflict) => `${conflict.name} is still on ${projectLabel(conflict)} (${conflict.role})`).join('; ')}. A fabricator can take a new project once their current one reaches Quality Check.`,
+    `${conflicts.map((conflict) => `${conflict.name} is still on ${projectLabel(conflict)} (${conflict.role})`).join('; ')}. A fabricator can take a new project once the current project's deadline enters the configured window or it reaches Quality Check.`,
     ErrorCode.FABRICATOR_ALREADY_ASSIGNED,
   );
 }

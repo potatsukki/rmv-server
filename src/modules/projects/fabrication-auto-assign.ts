@@ -3,6 +3,7 @@ import { Payment, PaymentPlan, Project, User } from '../../models/index.js';
 import { AppError } from '../../utils/appError.js';
 import { PaymentStageStatus, ProjectStatus, StaffAvailabilityStatus } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
+import { deadlineTime } from './fabrication-deadline.js';
 import {
   announceReservedProjectStart, hasRequiredInitialFabricationPayment, paidReservations, reconcileFabricationStart,
 } from './fabrication-start.js';
@@ -14,7 +15,7 @@ import {
 
 // Panel note 2026-11-27: "Project assigned to fabricator nearest the completion", automatically.
 // A paid project with no team gets a lead: someone free first, otherwise the fabricator whose
-// project reached Quality Check first. The lead adds assistants; the engineer / admin can change it.
+// eligible project has the earliest deadline. Quality Check also qualifies regardless of date.
 // QA 2026-11-30: a team chosen by hand before the start is a reservation. Once paid, the project
 // waits for its lead and is that lead's next project, before anything in the general line.
 
@@ -24,7 +25,7 @@ const isAway = (member: WorkloadMember) => member.workloadStatus === 'on_leave' 
 
 /**
  * The next lead from the workload list (already sorted free → nearest completion → busy → away):
- * the first person not on leave / unavailable whose team projects all reached Quality Check and who
+ * the first person not on leave / unavailable whose team projects all qualify by deadline or QC and who
  * has no paid reservation waiting for them (that one is their next project).
  */
 export function pickAutoAssignLead(staff: WorkloadMember[]): { member: WorkloadMember; reason: FabricationAutoAssignReason } | null {
@@ -36,12 +37,12 @@ export function pickAutoAssignLead(staff: WorkloadMember[]): { member: WorkloadM
 
   const from = member.activeProjects
     .filter((project) => project.nearCompletion && project.roles.some((role) => role !== 'delivery_crew'))
-    .sort((a, b) => b.progressPercent - a.progressPercent)[0];
+    .sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate))[0];
   return {
     member,
     reason: {
       kind: 'nearest_completion',
-      fromProject: { _id: from?._id ?? '', projectNumber: from?.projectNumber, title: from?.title, stage: from?.currentStage ?? null },
+      fromProject: { _id: from?._id ?? '', projectNumber: from?.projectNumber, title: from?.title, stage: from?.currentStage ?? null, estimatedCompletionDate: from?.estimatedCompletionDate ?? null },
     },
   };
 }

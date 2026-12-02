@@ -1,5 +1,10 @@
 import mongoose from 'mongoose';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+const periodic = vi.hoisted(() => ({ tick: undefined as (() => Promise<void> | void) | undefined }));
+vi.mock('../../jobs/minuteSchedule.js', () => ({ scheduleEveryMinute: (job: () => Promise<void> | void) => {
+  periodic.tick = job;
+  return () => { periodic.tick = undefined; };
+} }));
 
 const stubAll = vi.hoisted(() => (module: Record<string, unknown>) => Object.fromEntries(
   Object.entries(module).map(([key, value]) => [key, typeof value === 'function' ? vi.fn() : value]),
@@ -24,6 +29,7 @@ import { findFabricationTeamProblems } from './fabrication-team-audit.js';
 import { assignFabricationStaff, listFabricationStaffWorkload } from './projects.service.js';
 
 const uri = process.env.RMV_MONGO_TEST_URI;
+import { startFabricationSchedule } from '../../jobs/fabricationSchedule.js';
 
 // QA 2026-11-30 (Gene): "di makapag-assign ng fabri pag busy lahat". User decision: a manual assign
 // reserves a specific fabricator, even a busy one ("isusunod siya pag bayad na"). The project waits
@@ -138,6 +144,30 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
     const problems = await findFabricationTeamProblems();
     expect({ label, ...problems }).toEqual({ label, overlaps: [], doubleOnTeam: [], repeatedAutoAssign: [] });
   }
+
+  it('the periodic sweep starts a paid reserved project when the Manila day enters the deadline window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-18T02:00:00Z'));
+    let stop: (() => void) | undefined;
+    try {
+      const ana = await fabricator('ana');
+      const current = await inFabrication('PRJ-2026-09001', ana, FabricationStatus.CUTTING, [], {
+        estimatedCompletionDate: new Date('2026-11-22T17:00:00+08:00'),
+      });
+      const reserved = await notStarted('PRJ-2026-09002', { leadId: ana, paidAt: new Date('2026-11-17T02:00:00Z') });
+      stop = await startFabricationSchedule(); // Boot: deadline is four Manila days away.
+      expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+      vi.setSystemTime(new Date('2026-11-18T16:00:00Z')); // Midnight Nov 19 in Manila: now three days away.
+      await periodic.tick!();
+      expect(await statusOf(reserved.id)).toBe(ProjectStatus.FABRICATION);
+      expect(await leadOf(reserved.id)).toBe(ana);
+      expect((await FabricationUpdate.findOne({ projectId: current }))?.status).toBe(FabricationStatus.CUTTING);
+      await expectNoOverlap('deadline window');
+    } finally {
+      stop?.();
+      vi.useRealTimers();
+    }
+  });
 
   it("Gene's case: fabricators reserved on unpaid projects are free for paid work and keep their reservation", async () => {
     const ana = await fabricator('ana');

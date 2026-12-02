@@ -23,7 +23,7 @@ export interface FabricationTeamProblems {
 
 export async function findFabricationTeamProblems(): Promise<FabricationTeamProblems> {
   const active = await Project.find({ status: { $in: ACTIVE_FABRICATION_STATUSES } })
-    .select('projectNumber title status deliveryType fabricationLeadId fabricationAssistantIds')
+    .select('projectNumber title status deliveryType estimatedCompletionDate fabricationLeadId fabricationAssistantIds')
     .lean();
   const progress = await fabricationTrackProgress(active);
 

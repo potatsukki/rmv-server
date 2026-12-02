@@ -172,7 +172,7 @@ async function announceDroppedAssistants(project: ProjectDocument, dropped: Work
       conflict.staffId,
       NotificationCategory.FABRICATION,
       'Fabrication Assignment Changed',
-      `You were taken off the team of "${project.title}" when it started, because you are still on ${conflict.projectNumber || conflict.title || 'another project'} in the workshop. The lead can add you again once that project reaches Quality Check.`,
+      `You were taken off the team of "${project.title}" when it started, because you are still on ${conflict.projectNumber || conflict.title || 'another project'} in the workshop. The lead can add you again once that project enters the configured deadline window or reaches Quality Check.`,
       `/projects/${project._id}`,
     );
   }
@@ -272,14 +272,14 @@ async function announceReservationPaid(project: ProjectDocument, waitingFor: Wor
     String(project.fabricationLeadId),
     NotificationCategory.FABRICATION,
     'Reserved Project Paid',
-    `The required payment for ${project.projectNumber ? `${project.projectNumber} ` : ''}"${project.title}" is verified. It is your next project and starts automatically when ${current} reaches Quality Check.`,
+    `The required payment for ${project.projectNumber ? `${project.projectNumber} ` : ''}"${project.title}" is verified. It is your next project and starts automatically when ${current} enters the configured deadline window or reaches Quality Check.`,
     link,
   );
   await notifyUsers(
     project.engineerIds || [],
     NotificationCategory.FABRICATION,
     'Waiting for the Reserved Fabricator',
-    `The required payment for "${project.title}" is verified. ${waitingFor.name} starts it as soon as ${current} reaches Quality Check. You can change the team in the project.`,
+    `The required payment for "${project.title}" is verified. ${waitingFor.name} starts it as soon as ${current} enters the configured deadline window or reaches Quality Check. You can change the team in the project.`,
     link,
   );
   await createAndSendNotification(
@@ -354,7 +354,7 @@ export async function handleInitialFabricationPaymentVerified(
         project.engineerIds,
         NotificationCategory.FABRICATION,
         'Waiting for a Fabricator',
-        `The required payment for "${project.title}" is verified, but no fabricator is free yet. The system assigns a lead automatically when a fabricator is free or their project reaches Quality Check. You can also assign the team now.`,
+        `The required payment for "${project.title}" is verified, but no fabricator is free yet. The system assigns a lead automatically when a fabricator is free or their project enters the configured deadline window or reaches Quality Check. You can also assign the team now.`,
         link,
       );
       // A new project in line changes the "N projects waiting" of every open waiting card.
