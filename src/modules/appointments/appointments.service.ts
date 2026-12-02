@@ -3817,12 +3817,14 @@ export async function getAppointmentById(appointmentId: string, actorId: string,
       ocularAppointmentId: appointment._id,
       status: { $ne: ProjectStatus.CANCELLED },
     })
-      .select('_id projectNumber title measurementUnit lineItems')
+      .select('_id projectNumber title measurementUnit lineItems salesStaffId')
       .lean();
     if (linkedProject) {
       appointmentObject.linkedProject = {
         _id: String(linkedProject._id),
         projectNumber: linkedProject.projectNumber,
+        // The project's own staff runs the visit from the project page.
+        salesStaffId: linkedProject.salesStaffId ? String(linkedProject.salesStaffId) : undefined,
         title: linkedProject.title,
         items: await getLinkedProjectMeasurements(linkedProject),
       };
