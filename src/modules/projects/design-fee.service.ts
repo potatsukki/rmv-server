@@ -1,6 +1,7 @@
-import { Types } from 'mongoose';
+import { Types, type HydratedDocument } from 'mongoose';
+import type { IProject } from '../../models/Project.js';
 import { Project, Appointment, User, AuditLog } from '../../models/index.js';
-import { Payment, PaymentPlan } from '../../models/Payment.js';
+import { Payment, PaymentPlan, type IPayment } from '../../models/Payment.js';
 import { Blueprint } from '../../models/Blueprint.js';
 import { AppError, ErrorCode } from '../../utils/appError.js';
 import {
@@ -212,39 +213,7 @@ export async function issueFeeReceipt(paymentId: string | Types.ObjectId, cashie
   return receiptNumber;
 }
 
-// ── Design fee becomes due once the customer proceeds (project submitted after the ocular) ──
-
-export async function openDesignFee(projectId: string | Types.ObjectId) {
-  const { designFeeAmount } = await getFeePolicyConfig();
-  if (designFeeAmount <= 0) return null;
-
-  // Atomic: only projects that never had a design fee get one, so it is opened exactly once.
-  const project = await Project.findOneAndUpdate(
-    {
-      _id: projectId,
-      $or: [{ 'designFee.status': { $exists: false } }, { 'designFee.status': 'not_required' }],
-    },
-    { $set: { designFee: { amount: designFeeAmount, status: 'pending', dueAt: new Date() } } },
-    { new: true },
-  );
-  if (!project) return null;
-
-  await createAndSendNotification(
-    project.customerId,
-    NotificationCategory.PAYMENT,
-    'Design Fee Due',
-    `A non-refundable design fee of ${formatCurrency(designFeeAmount)} for "${project.title}" is due before the blueprint starts. Pay it from the Payments tab or at the RMV cashier. It will be deducted from your final payment.`,
-    `/projects/${project._id}/payments`,
-  );
-  await notifyRole(
-    Role.CASHIER,
-    NotificationCategory.PAYMENT,
-    'Design Fee Pending',
-    `Project "${project.title}" has a ${formatCurrency(designFeeAmount)} design fee waiting for payment.`,
-    `/projects/${project._id}/payments`,
-  );
-  return project;
-}
+// Design work is billed as a quotation line item. Existing paid fees remain historical credits.
 
 /** A project that stops before the design fee is paid is never charged for it. */
 export async function markDesignFeeNotCharged(projectId: string | Types.ObjectId) {
@@ -254,122 +223,27 @@ export async function markDesignFeeNotCharged(projectId: string | Types.ObjectId
   );
 }
 
-export function assertDesignFeeAllowsBlueprint(project: { designFee?: { status?: string } | null }) {
-  if (project.designFee?.status === 'pending') {
-    throw AppError.badRequest(
-      'The design fee must be paid and verified by the cashier before the blueprint starts',
-      ErrorCode.VALIDATION_ERROR,
-    );
-  }
-}
-
-/** Customer confirms in the app that the design fee is non-refundable. */
+/** Retired acknowledgment endpoint: existing clients receive the current costing policy. */
 export async function acknowledgeDesignFee(projectId: string, customerId: string) {
   const project = await Project.findById(projectId);
   if (!project) throw AppError.notFound('Project not found');
   if (project.customerId.toString() !== customerId) throw AppError.forbidden('Only the project customer can acknowledge this fee');
-  if (project.designFee?.status !== 'pending') throw AppError.badRequest('This project has no design fee waiting for payment');
-  if (project.designFee.acknowledgedAt) return project;
-
-  const updated = await Project.findOneAndUpdate(
-    { _id: projectId, 'designFee.status': 'pending', 'designFee.acknowledgedAt': { $exists: false } },
-    { $set: { 'designFee.acknowledgedAt': new Date(), 'designFee.acknowledgedVia': 'customer' } },
-    { new: true },
-  );
-  return updated || Project.findById(projectId);
+  throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
 }
 
+/** Retired collection entry point; keep a clear error for old clients and bookmarks. */
 export async function recordDesignFeePayment(
   projectId: string,
-  input: RecordFeeInput,
-  actorId: string,
-  ip?: string,
-  ua?: string,
-  /**
-   * Evidence source; the sales staff's on-site cash collection passes its own with
-   * `issueReceipt: false` (the cashier issues the receipt on receiving the cash, and the caller
-   * sends the customer the collection acknowledgement).
-   */
-  options: { source?: string; issueReceipt?: boolean } = {},
-) {
-  const existing = await Project.findById(projectId);
-  if (!existing) throw AppError.notFound('Project not found');
-  if (existing.designFee?.status !== 'pending') {
-    throw AppError.conflict(
-      existing.designFee?.status === 'verified'
-        ? 'The design fee for this project is already paid'
-        : 'This project has no design fee waiting for payment',
-      ErrorCode.DUPLICATE_ENTRY,
-    );
-  }
-  if (await Payment.exists({ stageId: `${DESIGN_FEE_STAGE_PREFIX}${projectId}`, paymentStatus: 'pending_verification' })) {
-    throw AppError.conflict('The customer sent a GCash payment for this design fee. Verify or reject it in the cashier queue first.');
-  }
-  const alreadyAcknowledged = Boolean(existing.designFee.acknowledgedAt);
-  if (!alreadyAcknowledged && !input.customerAcknowledgedInPerson) {
-    throw AppError.badRequest(
-      'The customer must acknowledge that the design fee is non-refundable before it is recorded',
-      ErrorCode.VALIDATION_ERROR,
-    );
-  }
-  const referenceNumber = cleanReference(input);
-
-  const now = new Date();
-  const paymentId = new Types.ObjectId();
-  // Claim the pending fee atomically so two cashiers cannot record it twice.
-  const project = await Project.findOneAndUpdate(
-    { _id: projectId, 'designFee.status': 'pending' },
-    {
-      $set: {
-        'designFee.status': 'verified',
-        'designFee.paidAt': now,
-        'designFee.method': input.method,
-        'designFee.referenceNumber': referenceNumber,
-        'designFee.paymentId': paymentId,
-        'designFee.recordedBy': actorId,
-        ...(alreadyAcknowledged ? {} : { 'designFee.acknowledgedAt': now, 'designFee.acknowledgedVia': 'in_person' }),
-      },
-    },
-    { new: true },
-  );
-  if (!project) throw AppError.conflict('The design fee for this project is already paid', ErrorCode.DUPLICATE_ENTRY);
-
-  const amount = project.designFee!.amount;
-  const { payment, receiptNumber } = await issueVerifiedFeePayment({
-    paymentId,
-    project,
-    stageId: `${DESIGN_FEE_STAGE_PREFIX}${project._id}`,
-    label: DESIGN_FEE_LABEL,
-    amount,
-    input,
-    referenceNumber,
-    actorId,
-    source: options.source ?? 'cashier_design_fee',
-    auditType: 'design_fee',
-    paidAt: now,
-    ip,
-    ua,
-    issueReceipt: options.issueReceipt,
-  });
-  if (receiptNumber) {
-    await Project.updateOne({ _id: project._id }, { $set: { 'designFee.receiptNumber': receiptNumber } });
-    await createAndSendNotification(
-      project.customerId,
-      NotificationCategory.PAYMENT,
-      'Design Fee Received',
-      `Your design fee of ${formatCurrency(amount)} for "${project.title}" is verified. Receipt: ${receiptNumber}. The engineer can now start your blueprint.`,
-      `/projects/${project._id}/payments`,
-    );
-  }
-  await notifyRole(
-    Role.ENGINEER,
-    NotificationCategory.PROJECT,
-    'Design Fee Paid',
-    `The design fee for "${project.title}" is paid. The blueprint can start.`,
-    `/projects/${project._id}`,
-  );
-
-  return { project, payment, receiptNumber };
+  _input: RecordFeeInput,
+  _actorId: string,
+  _ip?: string,
+  _ua?: string,
+  _options: { source?: string; issueReceipt?: boolean } = {},
+): Promise<{ project: HydratedDocument<IProject>; payment: HydratedDocument<IPayment>; receiptNumber?: string }> {
+  const project = await Project.findById(projectId);
+  if (!project) throw AppError.notFound('Project not found');
+  if (project.designFee?.status === 'verified') throw AppError.conflict('The design fee for this project is already paid', ErrorCode.DUPLICATE_ENTRY);
+  throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
 }
 
 /** Cashier approved the customer's online (GCash) design fee payment. */
@@ -398,7 +272,7 @@ export async function completeDesignFeeOnlinePayment(
     Role.ENGINEER,
     NotificationCategory.PROJECT,
     'Design Fee Paid',
-    `The design fee for "${project.title}" is paid. The blueprint can start.`,
+    `The design fee for "${project.title}" is paid. The payment is kept as a credit against the project costing.`,
     `/projects/${project._id}`,
   );
   return project;
@@ -529,17 +403,10 @@ export async function recordRevisionFeePayment(
 }
 
 export async function listPendingFees() {
-  const [designFees, pendingRevisions] = await Promise.all([
-    Project.find({ 'designFee.status': 'pending', deletedAt: null })
-      .select('projectNumber title status designFee customerId createdAt')
-      .populate('customerId', 'firstName lastName customerNumber email phone')
-      .sort({ 'designFee.dueAt': 1 })
-      .lean(),
-    Blueprint.find({ 'revisionFee.status': 'pending' })
-      .select('projectId projectItemId version revisionFee updatedAt')
-      .sort({ updatedAt: 1 })
-      .lean(),
-  ]);
+  const pendingRevisions = await Blueprint.find({ 'revisionFee.status': 'pending' })
+    .select('projectId projectItemId version revisionFee updatedAt')
+    .sort({ updatedAt: 1 })
+    .lean();
 
   const projectIds = [...new Set(pendingRevisions.map((blueprint) => blueprint.projectId.toString()))];
   const projects = projectIds.length
@@ -560,7 +427,7 @@ export async function listPendingFees() {
     }] : [];
   });
 
-  return { designFees, revisionFees };
+  return { designFees: [], revisionFees };
 }
 
 // ── Credits: the paid design fee (and, by policy, the ocular fee) is deducted from one plan once ──
@@ -643,13 +510,16 @@ function ocularFeeIsPaid(appointment: { ocularFeePaid?: boolean; ocularFeeStatus
 export async function applyFeeCreditsToNewPlans<T extends PlanLike>(projectId: string | Types.ObjectId, plans: T[]) {
   const first = plans[0];
   if (!first) return plans;
+  if (await Payment.exists({ stageId: `${DESIGN_FEE_STAGE_PREFIX}${projectId}`, paymentStatus: 'pending_verification' })) {
+    throw AppError.conflict('A previously submitted design fee payment is awaiting cashier review. Review it before creating the project payment plan so its credit is applied once.');
+  }
   first._id ||= new Types.ObjectId();
   const multiplier = 1 + (first.surchargePercent || 0) / 100;
   first.baseAmount ??= roundMoney(first.totalAmount / multiplier);
 
   const { ocularFeeOnProceed } = await getFeePolicyConfig();
 
-  // Design fee: paid before the blueprint, then deducted once from the final payment.
+  // Historical fees already paid separately are credited once; new design work is in costing.
   const designClaim = await Project.findOneAndUpdate(
     { _id: projectId, 'designFee.status': 'verified', 'designFee.creditedPlanId': { $exists: false } },
     { $set: { 'designFee.creditedPlanId': first._id } },
@@ -731,8 +601,8 @@ export async function getProjectFeeSummary(projectId: string) {
     projectCost = Number.isFinite(total) && total > 0 ? roundMoney(total) : null;
   }
 
-  const designStatus = project.designFee?.status || 'not_required';
-  const designCharged = designStatus === 'pending' || designStatus === 'verified';
+  const designStatus = project.designFee?.status === 'verified' ? 'verified' : 'not_required';
+  const designCharged = designStatus === 'verified';
   const designAmount = designCharged ? roundMoney(project.designFee?.amount || 0) : 0;
   const designPaid = designStatus === 'verified' ? designAmount : 0;
   const planDesignCredit = roundMoney(plans.reduce((sum, plan) => sum + (plan.designFeeCredit || 0), 0));

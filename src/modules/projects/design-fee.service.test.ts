@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   userFindById: vi.fn(),
   auditCreate: vi.fn(),
   paymentCreate: vi.fn(),
+  paymentExists: vi.fn(),
   planFind: vi.fn(),
   blueprintFindOne: vi.fn(),
   blueprintFindById: vi.fn(),
@@ -34,7 +35,7 @@ vi.mock('../../models/index.js', () => ({
   AuditLog: { create: mocks.auditCreate },
 }));
 vi.mock('../../models/Payment.js', () => ({
-  Payment: { create: mocks.paymentCreate, exists: async () => null },
+  Payment: { create: mocks.paymentCreate, exists: mocks.paymentExists },
   PaymentPlan: { find: () => ({ lean: mocks.planFind }) },
 }));
 vi.mock('../../models/Blueprint.js', () => ({
@@ -63,11 +64,9 @@ vi.mock('../maps/maps.service.js', () => ({ OCULAR_TOLL_NOTE: 'Toll fees are sho
 import {
   acknowledgeDesignFee,
   applyFeeCreditsToNewPlans,
-  assertDesignFeeAllowsBlueprint,
   deductCreditFromPlan,
   deductCreditFromFinalStage,
   getProjectFeeSummary,
-  openDesignFee,
   prepareRevisionFee,
   recordDesignFeePayment,
   recordRevisionFeePayment,
@@ -89,86 +88,27 @@ beforeEach(() => {
     designFeeAmount: 1000, ocularFeeOnProceed: 'separate', revisionFeeAmount: 1000, freeRevisionLimit: 3,
   });
   mocks.blueprintFindRevised.mockResolvedValue([]);
+  mocks.paymentExists.mockResolvedValue(null);
 });
 
-describe('design fee lifecycle', () => {
-  it('opens the ₱1,000 design fee once when the customer proceeds', async () => {
-    mocks.projectFindOneAndUpdate.mockResolvedValueOnce({ _id: 'project-1', customerId: 'customer-1', title: 'Gate' });
-
-    await openDesignFee('project-1');
-
-    expect(mocks.projectFindOneAndUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({ _id: 'project-1' }),
-      { $set: { designFee: expect.objectContaining({ amount: 1000, status: 'pending' }) } },
-      { new: true },
-    );
-    expect(mocks.notify).toHaveBeenCalledWith('customer-1', expect.anything(), 'Design Fee Due', expect.stringContaining('non-refundable'), expect.any(String));
+describe('design fee billed in costing', () => {
+  it('refuses the retired prepayment acknowledgment without modifying the project', async () => {
+    mocks.projectFindById.mockResolvedValueOnce({ customerId: 'customer-1', designFee: { amount: 1000, status: 'pending' } });
+    await expect(acknowledgeDesignFee('project-1', 'customer-1')).rejects.toThrow('included in the project costing');
+    expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
   });
 
-  it('blocks the blueprint only while the design fee is pending', () => {
-    expect(() => assertDesignFeeAllowsBlueprint({ designFee: { status: 'pending' } })).toThrow('design fee must be paid');
-    expect(() => assertDesignFeeAllowsBlueprint({ designFee: { status: 'verified' } })).not.toThrow();
-    // Projects created before the fee existed are not blocked.
-    expect(() => assertDesignFeeAllowsBlueprint({})).not.toThrow();
-  });
-
-  it('lets only the project customer acknowledge the non-refundable design fee', async () => {
-    const pending = { _id: 'project-1', customerId: { toString: () => 'customer-1' }, designFee: { amount: 1000, status: 'pending' } };
-    mocks.projectFindById.mockResolvedValueOnce(pending);
-    await expect(acknowledgeDesignFee('project-1', 'someone-else')).rejects.toThrow('Only the project customer');
-
-    mocks.projectFindById.mockResolvedValueOnce(pending);
-    mocks.projectFindOneAndUpdate.mockResolvedValueOnce({ ...pending, designFee: { ...pending.designFee, acknowledgedAt: new Date() } });
-    await acknowledgeDesignFee('project-1', 'customer-1');
-    expect(mocks.projectFindOneAndUpdate).toHaveBeenCalledWith(
-      expect.objectContaining({ 'designFee.status': 'pending' }),
-      { $set: { 'designFee.acknowledgedAt': expect.any(Date), 'designFee.acknowledgedVia': 'customer' } },
-      { new: true },
-    );
-  });
-
-  it('refuses to record the fee until the customer acknowledged it is non-refundable', async () => {
+  it.each([PaymentMethod.CASH, PaymentMethod.GCASH, PaymentMethod.BANK_TRANSFER] as const)('refuses a separate %s collection even for an old pending fee', async (method) => {
     mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', designFee: { amount: 1000, status: 'pending' } });
-    await expect(recordDesignFeePayment('project-1', { method: PaymentMethod.CASH }, 'cashier-1'))
-      .rejects.toThrow('non-refundable');
+    await expect(recordDesignFeePayment('project-1', { method, customerAcknowledgedInPerson: true, referenceNumber: '1234567890123' }, 'cashier-1'))
+      .rejects.toThrow('included in the project costing');
     expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.paymentCreate).not.toHaveBeenCalled();
   });
 
-  it('records an in-person acknowledgment, issues a receipt, and refuses a second recording', async () => {
-    const pending = { _id: 'project-1', customerId: 'customer-1', title: 'Gate', designFee: { amount: 1000, status: 'pending' } };
-    mocks.projectFindById.mockResolvedValueOnce(pending);
-    mocks.projectFindOneAndUpdate.mockResolvedValueOnce({ ...pending, designFee: { amount: 1000, status: 'verified' } });
-    mockReceipt();
-
-    const result = await recordDesignFeePayment(
-      'project-1',
-      { method: PaymentMethod.CASH, customerAcknowledgedInPerson: true },
-      'cashier-1',
-    );
-
-    expect(result.receiptNumber).toBe('RMV-2026-00001');
-    expect(mocks.projectFindOneAndUpdate).toHaveBeenCalledWith(
-      { _id: 'project-1', 'designFee.status': 'pending' },
-      { $set: expect.objectContaining({ 'designFee.status': 'verified', 'designFee.acknowledgedVia': 'in_person' }) },
-      { new: true },
-    );
-    expect(mocks.paymentCreate).toHaveBeenCalledWith(expect.objectContaining({
-      stageId: 'design-fee-project-1', amountPaid: 1000, paymentStatus: 'paid', receiptNumber: 'RMV-2026-00001',
-    }));
-    expect(mocks.sendEmail).toHaveBeenCalledTimes(1);
-
-    mocks.projectFindById.mockResolvedValueOnce({ ...pending, designFee: { amount: 1000, status: 'verified' } });
-    await expect(recordDesignFeePayment('project-1', { method: PaymentMethod.CASH }, 'cashier-1'))
-      .rejects.toThrow('already paid');
-  });
-
-  it('requires a reference number for GCash and bank payments', async () => {
-    mocks.projectFindById.mockResolvedValueOnce({
-      _id: 'project-1', designFee: { amount: 1000, status: 'pending', acknowledgedAt: new Date() },
-    });
-    await expect(recordDesignFeePayment('project-1', { method: PaymentMethod.GCASH }, 'cashier-1'))
-      .rejects.toThrow('reference number');
-    expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
+  it('preserves the already-paid protection on historical fees', async () => {
+    mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', designFee: { amount: 1000, status: 'verified' } });
+    await expect(recordDesignFeePayment('project-1', { method: PaymentMethod.CASH }, 'cashier-1')).rejects.toThrow('already paid');
   });
 });
 
@@ -197,6 +137,13 @@ describe('revision fee', () => {
 });
 
 describe('design fee credit', () => {
+  it('waits for review of a historical submitted payment before creating a plan, without claiming or losing its credit', async () => {
+    mocks.paymentExists.mockResolvedValueOnce({ _id: 'old-proof' });
+    const plan = { totalAmount: 21000, stages: [stage(21000)] };
+    await expect(applyFeeCreditsToNewPlans('project-1', [plan])).rejects.toThrow('previously submitted design fee');
+    expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(plan.totalAmount).toBe(21000);
+  });
   it('deducts an amount from the plan total and keeps stage sums equal to the new total', () => {
     const plan = { totalAmount: 55000, stages: [stage(16500), stage(22000), stage(16500)] };
 
@@ -239,6 +186,13 @@ describe('design fee credit', () => {
 });
 
 describe('project fee summary', () => {
+  it('ignores an obsolete pending fee and charges a quotation containing design work only once', async () => {
+    mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', totalCost: 51000, designFee: { amount: 1000, status: 'pending' } });
+    mocks.planFind.mockResolvedValueOnce([]);
+    const summary = await getProjectFeeSummary('project-1');
+    expect(summary).toMatchObject({ projectCost: 51000, designFee: { amount: 0, status: 'not_required' }, designFeeCredit: 0, totalAmountDue: 51000, remainingBalance: 51000 });
+  });
+
   const project = (designFee: Record<string, unknown>) => ({
     _id: { toString: () => 'project-1' },
     ocularAppointmentId: 'ocular-1',

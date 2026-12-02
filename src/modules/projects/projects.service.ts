@@ -44,7 +44,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { PaymentStageStatus } from '../../utils/constants.js';
 import { getInstallmentConfig } from '../config/config.service.js';
 import { describeDeliveryFee } from '../delivery/delivery-rates.js';
-import { applyFeeCreditsToNewPlans, markDesignFeeNotCharged, openDesignFee } from './design-fee.service.js';
+import { applyFeeCreditsToNewPlans, markDesignFeeNotCharged } from './design-fee.service.js';
 import { generateProjectNumber } from '../../utils/projectNumber.js';
 import { designItemKey, projectItemFilterForReport } from '../../services/project-item-identity.js';
 import { seedFabricationItems } from '../fabrication/fabrication.service.js';
@@ -274,8 +274,7 @@ function assertSignedContractKey(key: string) {
 }
 
 async function notifyProjectSubmittedAfterContract(project: any) {
-  // The customer proceeded past the ocular visit, so the design fee is now due before the blueprint.
-  await openDesignFee(project._id);
+  // Design work is quoted in costing; proceeding no longer opens a separate design fee.
 
   await createAndSendNotification(
     project.customerId,

@@ -69,6 +69,15 @@ beforeEach(() => {
 });
 
 describe('GCash request validation', () => {
+  it('refuses new design-fee payments while retaining history and old-proof review access', async () => {
+    const projectId = '555555555555555555555555';
+    db.project.mockReturnValue(query({ _id: projectId, customerId, designFee: { amount: 1000, status: 'pending' } }));
+    const target = { stageId: `design-fee-${projectId}` };
+    await expect(resolveGcashTarget(target, customerId)).rejects.toThrow('included in the project costing');
+    await expect(resolveGcashTarget(target, customerId, undefined, true)).resolves.toMatchObject({ amount: 1000 });
+    await expect(resolveGcashTarget(target, customerId, undefined, false, true)).resolves.toMatchObject({ amount: 1000 });
+    expect(db.create).not.toHaveBeenCalled();
+  });
   it('requires exactly one booking or stage and required submission details', () => {
     expect(gcashTargetSchema.safeParse({}).success).toBe(false);
     expect(gcashTargetSchema.safeParse({ bookingId, stageId: 'stage-1' }).success).toBe(false);

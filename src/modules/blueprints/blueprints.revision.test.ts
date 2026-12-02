@@ -141,12 +141,12 @@ describe('component-scoped blueprint revisions', () => {
     const result = await uploadRevision('bp-1', revisionUploadSchema.parse({
       blueprintKey: 'changed.pdf', designKey: 'changed.png', quotation: { total: 4000 },
     }), 'engineer-1');
-    // The new quotation is auto-approved on send, and the design was already approved,
-    // so this lands fully approved without a separate customer "Approve Billing" click.
+    // The design stays approved; the new quotation waits for the customer's "Approve Billing"
+    // or "Request Revision" (user decision 2026-12-02: no auto-approval on send).
     expect(result).toMatchObject({
       blueprintKey: 'original-blueprint.pdf', designKey: 'original-design.png',
-      blueprintApproved: true, costingApproved: true, quotation: { total: 4000 },
-      status: BlueprintStatus.APPROVED,
+      blueprintApproved: true, costingApproved: false, quotation: { total: 4000 },
+      status: BlueprintStatus.UPLOADED,
     });
   });
 
@@ -200,12 +200,11 @@ describe('component-scoped blueprint revisions', () => {
       mode: 'revision', sourceBlueprintId: 'bp-1', files: {}, deleteOne: vi.fn(),
       quotation: { lineItems: [{ label: 'Steel', quantity: 1, materials: '4000', labor: '' }] },
     });
-    // The new quotation is auto-approved on send, and the design was already approved,
-    // so this lands fully approved without a separate customer "Approve Billing" click.
+    // Sent to the customer, who now approves the billing or requests a revision.
     expect(await finalizeBlueprintDraft('project-1', 'engineer-1')).toMatchObject({
       blueprintKey: 'original-blueprint.pdf', designKey: 'original-design.png',
-      quotation: { total: 4000 }, blueprintApproved: true, costingApproved: true,
-      quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.APPROVED,
+      quotation: { total: 4000 }, blueprintApproved: true, costingApproved: false,
+      quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.UPLOADED,
     });
   });
 
@@ -231,14 +230,25 @@ describe('component-scoped blueprint revisions', () => {
     expect(bp.save).toHaveBeenCalled();
   });
 
-  it('auto-approves billing and design on the initial blueprint upload once a quotation is sent', async () => {
+  it('sends the quotation for the customer to approve: design approved, billing not (user decision 2026-12-02)', async () => {
     mocks.blueprintFindOne.mockResolvedValue(null);
     const result = await uploadBlueprint(uploadBlueprintSchema.parse({
       projectId: 'project-1', blueprintKey: 'blueprint.pdf', designKey: 'design.png',
       quotation: { total: 5000 },
     }), 'engineer-1');
-    // The customer no longer reviews the design or clicks a separate "Approve Billing" step.
-    expect(result).toMatchObject({ blueprintApproved: true, costingApproved: true, quotationReviewStatus: 'sent_to_customer' });
+    // The design was approved in Design Review; the customer chooses Approve Billing or Request Revision.
+    expect(result).toMatchObject({
+      blueprintApproved: true, costingApproved: false, quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.UPLOADED,
+    });
+  });
+
+  it('allows blueprint work on an old unpaid design fee because the fee is now billed in costing', async () => {
+    const project = { _id: 'project-1', title: 'Railings', customerId: 'customer-1', engineerIds: ['engineer-1'], status: ProjectStatus.BLUEPRINT, designFee: { amount: 1000, status: 'pending' }, save: vi.fn() };
+    mocks.projectFindById.mockReturnValue(Object.assign(Promise.resolve(project), { select: vi.fn().mockResolvedValue(project) }));
+    mocks.blueprintFindOne.mockResolvedValue(null);
+    await expect(uploadBlueprint(uploadBlueprintSchema.parse({ projectId: 'project-1', blueprintKey: 'blueprint.pdf', designKey: 'design.png' }), 'engineer-1'))
+      .resolves.toMatchObject({ blueprintKey: 'blueprint.pdf' });
+    expect(project.designFee).toEqual({ amount: 1000, status: 'pending' });
   });
 
   it('does not auto-approve billing when no quotation is uploaded yet', async () => {

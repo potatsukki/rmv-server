@@ -1,9 +1,7 @@
 import type { Types } from 'mongoose';
-import { Blueprint, Payment, PaymentPlan } from '../../models/index.js';
+import { Blueprint, PaymentPlan } from '../../models/index.js';
 import { PaymentStageStatus, ProjectStatus } from '../../utils/constants.js';
 
-// Same key as DESIGN_FEE_STAGE_PREFIX in projects/design-fee.service.ts (not imported to keep this module light).
-const DESIGN_FEE_STAGE_PREFIX = 'design-fee-';
 
 /** What a customer still has to pay on a project right now. */
 export interface ProjectPaymentDue {
@@ -45,19 +43,12 @@ export async function getProjectPaymentDue(projects: PaymentDueProject[]) {
   if (openProjects.length === 0) return result;
 
   const projectIds = openProjects.map((project) => project._id);
-  const designFeeStageIds = openProjects
-    .filter((project) => project.designFee?.status === 'pending')
-    .map((project) => `${DESIGN_FEE_STAGE_PREFIX}${String(project._id)}`);
-
-  const [plans, revisionFeeProjectIds, designFeesAwaitingReview] = await Promise.all([
+  const [plans, revisionFeeProjectIds] = await Promise.all([
     PaymentPlan.find({ projectId: { $in: projectIds } })
       .select('projectId stages.status stages.activatedAt stages.amount stages.amountPaid stages.creditApplied')
       .lean()
       .exec(),
     Blueprint.distinct('projectId', { projectId: { $in: projectIds }, 'revisionFee.status': 'pending' }).exec(),
-    designFeeStageIds.length > 0
-      ? Payment.distinct('stageId', { stageId: { $in: designFeeStageIds }, paymentStatus: 'pending_verification' }).exec()
-      : Promise.resolve([] as unknown[]),
   ]);
 
   const projectsWithPlan = new Set<string>();
@@ -76,13 +67,11 @@ export async function getProjectPaymentDue(projects: PaymentDueProject[]) {
   }
 
   const revisionFeeDue = new Set(revisionFeeProjectIds.map(String));
-  const awaitingReview = new Set(designFeesAwaitingReview.map(String));
 
   for (const project of openProjects) {
     const projectId = String(project._id);
     const dueStages = dueStagesByProject.get(projectId) ?? 0;
-    const designFee = project.designFee?.status === 'pending'
-      && !awaitingReview.has(`${DESIGN_FEE_STAGE_PREFIX}${projectId}`);
+    const designFee = false; // Design work is part of the costing, not a separate amount due.
     const revisionFee = revisionFeeDue.has(projectId);
     const needsPlan = project.status === ProjectStatus.APPROVED && !projectsWithPlan.has(projectId);
 
