@@ -61,7 +61,7 @@ vi.mock('../uploads/upload.service.js', () => ({
   generateDownloadUrl: vi.fn(), verifyFileExists: vi.fn(),
 }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
-vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn(), getFabricatorNearDeadlineDays: async () => 3 }));
+vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn() }));
 vi.mock('./design-fee.service.js', () => ({
   openDesignFee: mocks.openDesignFee,
   markDesignFeeNotCharged: vi.fn(),

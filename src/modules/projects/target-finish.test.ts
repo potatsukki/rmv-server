@@ -5,7 +5,8 @@ const mocks = vi.hoisted(() => ({ blueprintFind: vi.fn(), loggerError: vi.fn() }
 vi.mock('../../models/Blueprint.js', () => ({ Blueprint: { find: mocks.blueprintFind } }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: mocks.loggerError } }));
 
-import { addWorkingDays, applyTargetFinishDate, getProjectWorkingDays } from './target-finish.js';
+import { addWorkingDays, applyTargetFinishDate, getProjectWorkingDays, getProjectTargetFinishDate } from './target-finish.js';
+import { deadlineReached } from './fabrication-deadline.js';
 
 function blueprints(value: object[]) {
   mocks.blueprintFind.mockReturnValue({
@@ -53,6 +54,50 @@ describe('getProjectWorkingDays', () => {
 
 describe('applyTargetFinishDate', () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it.each([
+    ['2 Weeks', '2026-12-14'],
+    ['2-3 Weeks', '2026-12-21'],
+    ['2–3 weeks', '2026-12-21'],
+    ['1 Week', '2026-12-07'],
+  ])('uses the engineer estimate %s through its target date %s', async (estimatedDuration, expected) => {
+    blueprints([{ version: 1, quotation: { estimatedDuration } }]);
+    const project: { _id: string; estimatedCompletionDate?: Date } = { _id: 'project-1' };
+    await applyTargetFinishDate(project, new Date('2026-11-30T02:00:00Z'));
+    expect(manilaDate(project.estimatedCompletionDate!)).toBe(expected);
+    expect(project.estimatedCompletionDate!.toISOString()).toContain('T09:00:00.000Z');
+    if (estimatedDuration === '2 Weeks') {
+      expect(deadlineReached(project.estimatedCompletionDate, new Date('2026-12-11T02:00:00Z'))).toBe(false);
+      expect(deadlineReached(project.estimatedCompletionDate, new Date('2026-12-13T16:00:00Z'))).toBe(true);
+    }
+  });
+
+  it('counts weeks as calendar weeks, including a Sunday fabrication start', async () => {
+    blueprints([{ version: 1, quotation: { estimatedDuration: '2 weeks' } }]);
+    const target = await getProjectTargetFinishDate('project-1', new Date('2026-11-29T02:00:00Z'));
+    expect(manilaDate(target!)).toBe('2026-12-13');
+  });
+
+  it('prefers explicit working days over a generic weeks suggestion', async () => {
+    blueprints([{ version: 1, quotation: { workingDays: 2, estimatedDuration: '2-3 Weeks' } }]);
+    const target = await getProjectTargetFinishDate('project-1', new Date('2026-11-30T02:00:00Z'));
+    expect(manilaDate(target!)).toBe('2026-12-02');
+  });
+
+  it('uses the longest latest item estimate and an engineer-adjusted duration', async () => {
+    blueprints([
+      { projectItemId: 'a', version: 3, quotation: { estimatedDuration: '2 Weeks' } },
+      { projectItemId: 'b', version: 2, quotation: { adjustedEstimatedDuration: '4 Weeks', estimatedDuration: '2-3 Weeks' } },
+      { projectItemId: 'a', version: 1, quotation: { estimatedDuration: '10 Weeks' } },
+    ]);
+    const target = await getProjectTargetFinishDate('project-1', new Date('2026-11-30T02:00:00Z'));
+    expect(manilaDate(target!)).toBe('2026-12-28');
+  });
+
+  it('leaves missing or unsupported estimates unknown instead of guessing a duration', async () => {
+    blueprints([{ version: 1, quotation: { estimatedDuration: 'To be confirmed' } }]);
+    expect(await getProjectTargetFinishDate('project-1', new Date())).toBeNull();
+  });
 
   it('sets the target finish date from the quoted working days', async () => {
     blueprints([{ projectItemId: 'item-1', version: 1, quotation: { workingDays: 3 } }]);

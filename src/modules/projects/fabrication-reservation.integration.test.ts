@@ -145,7 +145,7 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
     expect({ label, ...problems }).toEqual({ label, overlaps: [], doubleOnTeam: [], repeatedAutoAssign: [] });
   }
 
-  it('the periodic sweep starts a paid reserved project when the Manila day enters the deadline window', async () => {
+  it('the periodic sweep starts a paid reserved project on its engineer target date', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-18T02:00:00Z'));
     let stop: (() => void) | undefined;
@@ -159,10 +159,13 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
       expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
       vi.setSystemTime(new Date('2026-11-18T16:00:00Z')); // Midnight Nov 19 in Manila: now three days away.
       await periodic.tick!();
+      expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+      vi.setSystemTime(new Date('2026-11-21T16:00:00Z')); // Midnight Nov 22: the target calendar date.
+      await periodic.tick!();
       expect(await statusOf(reserved.id)).toBe(ProjectStatus.FABRICATION);
       expect(await leadOf(reserved.id)).toBe(ana);
       expect((await FabricationUpdate.findOne({ projectId: current }))?.status).toBe(FabricationStatus.CUTTING);
-      await expectNoOverlap('deadline window');
+      await expectNoOverlap('engineer target completion date');
     } finally {
       stop?.();
       vi.useRealTimers();

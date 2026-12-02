@@ -42,7 +42,7 @@ import type { IProject } from '../../models/Project.js';
 import type { SlotCode } from '../../utils/constants.js';
 import { v4 as uuidv4 } from 'uuid';
 import { PaymentStageStatus } from '../../utils/constants.js';
-import { getInstallmentConfig, getFabricatorNearDeadlineDays } from '../config/config.service.js';
+import { getInstallmentConfig } from '../config/config.service.js';
 import { deadlineFreeFrom, deadlineTime } from './fabrication-deadline.js';
 import { describeDeliveryFee } from '../delivery/delivery-rates.js';
 import { applyFeeCreditsToNewPlans, markDesignFeeNotCharged } from './design-fee.service.js';
@@ -2450,7 +2450,7 @@ async function finishFabricationTeamAssignment(
   }
   const fabricationUpdatesUnlocked = project.status === ProjectStatus.FABRICATION;
   const waitingForText = start.waitingFor
-    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} enters the configured deadline window or reaches Quality Check.`
+    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} reaches its target completion date or reaches Quality Check.`
     : null;
 
   try {
@@ -2735,7 +2735,7 @@ export type FabricationWorkloadStatus = 'available' | 'busy' | 'on_leave' | 'una
 export type FabricationWorkloadRole = 'lead' | 'assistant' | 'delivery_crew';
 /**
  * Workshop load from lead / assistant work only: free (no team project), finishing (every team
- * project reached Quality Check, so they can take the next project) or busy.
+ * project reached its target date or Quality Check, so they can take the next project) or busy.
  */
 export type FabricationTeamStatus = 'free' | 'finishing' | 'busy';
 
@@ -2744,7 +2744,6 @@ export type FabricationTeamStatus = 'free' | 'finishing' | 'busy';
  * order the next project should go to them: free first, then the ones nearest completion.
  */
 export async function listFabricationStaffWorkload() {
-  const nearDeadlineDays = await getFabricatorNearDeadlineDays();
   const staff = await User.find({ roles: Role.FABRICATION_STAFF, isActive: true })
     .select('firstName lastName availabilityStatus availabilityNote')
     .sort({ firstName: 1, lastName: 1 })
@@ -2776,7 +2775,7 @@ export async function listFabricationStaffWorkload() {
   const paidReservationIds = await paidProjectIds(reservations.map((project) => project._id));
 
   // Stage of each active project's slowest part, and whether all of it reached Quality Check.
-  const progressByProject = await fabricationTrackProgress(projects, { nearDeadlineDays });
+  const progressByProject = await fabricationTrackProgress(projects);
 
   const members = staff.map((member) => {
     const memberId = member._id.toString();
@@ -2799,7 +2798,7 @@ export async function listFabricationStaffWorkload() {
         ...progress,
         nearCompletion,
         estimatedCompletionDate: project.estimatedCompletionDate ?? null,
-        freeFrom: deadlineFreeFrom(project.estimatedCompletionDate, nearDeadlineDays),
+        freeFrom: deadlineFreeFrom(project.estimatedCompletionDate),
       }];
     }).sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate));
     // When this person is free of workshop work: their lead / assistant projects finishing.
@@ -2856,14 +2855,13 @@ export async function listFabricationStaffWorkload() {
       lowestProgressPercent: lowestProgress,
       hasTeamProject: teamProjects.length > 0,
       teamStatus,
-      nearDeadlineDays,
       reservedProjects,
       /** A paid project reserved for them as lead waits: it is their next project, not the queue's. */
       hasPaidReservation: reservedProjects.some((project) => project.paid && project.role === 'lead'),
     };
   });
 
-  // Free → eligible (deadline window or Quality Check) → busy → away. Eligible and busy
+  // Free → eligible (target completion date or Quality Check) → busy → away. Eligible and busy
   // groups use their earliest team deadline, undated last; ties preserve the staff name order.
   const group = (member: typeof members[number]) => {
     if (member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable') return 3;
