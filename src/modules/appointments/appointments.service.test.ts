@@ -170,6 +170,7 @@ import {
   reassignAppointmentSales,
   reviewAssignedAppointment,
   requestAppointment,
+  agentCreateAppointment,
   requestReschedule,
   submitSiteDetails,
   updateConsultationAttendance,
@@ -1114,6 +1115,41 @@ describe('requestAppointment', () => {
     slotCode: '09:00',
     serviceTypes: [ServiceType.RAILINGS],
   } as Parameters<typeof requestAppointment>[0];
+
+  // The user's Dec 7 ocular: on site 10:00-11:30, 30 min drive + 1 hr traffic
+  // each way, so staff is away 8:15-13:00. Customer and agent writes share this guard.
+  const roundtrip = {
+    salesStaffId: 'sales-1', date: '2026-09-01', type: AppointmentType.OCULAR,
+    slotCode: '10:00', travelDurationMinutes: 30, distanceKm: 15.3,
+  };
+
+  it.each(['customer', 'agent'] as const)('blocks %s bookings throughout the ocular outbound, on-site and return time', async (actor) => {
+    for (const status of [AppointmentStatus.CONFIRMED, AppointmentStatus.COMPLETED]) {
+      for (const slotCode of ['09:00', '10:00', '11:00']) {
+        mockBookableOfficeSlot();
+        mockAppointmentFind.mockReset();
+        mockAppointmentFind.mockImplementation((filter: { customerId?: string }) => selectLeanResult(filter.customerId ? [] : [{ ...roundtrip, status }]));
+        if (actor === 'agent') mockUserFindById.mockResolvedValueOnce({ roles: [Role.CUSTOMER] });
+        const attempt = actor === 'customer'
+          ? requestAppointment({ ...officeRequest, slotCode }, 'another-customer', [Role.CUSTOMER])
+          : agentCreateAppointment({ ...officeRequest, slotCode, customerId: 'another-customer' } as Parameters<typeof agentCreateAppointment>[0], 'agent-1');
+        await expect(attempt).rejects.toMatchObject({ code: 'SLOT_LOCKED' });
+        expect(mockAppointmentCreate).not.toHaveBeenCalled();
+        // The rejected write never consumed these success-path once mocks.
+        mockAppointmentCreate.mockReset();
+        mockAuditCreate.mockReset();
+        mockNotifyRole.mockReset();
+      }
+    }
+  });
+
+  it('allows a different customer to book a consultation at the exact 1 PM return boundary', async () => {
+    mockBookableOfficeSlot();
+    mockAppointmentFind.mockReset();
+    mockAppointmentFind.mockImplementation((filter: { customerId?: string }) => selectLeanResult(filter.customerId ? [] : [{ ...roundtrip, status: AppointmentStatus.CONFIRMED }]));
+    await expect(requestAppointment({ ...officeRequest, slotCode: '13:00' }, 'another-customer', [Role.CUSTOMER]))
+      .resolves.toMatchObject({ slotCode: '13:00', status: AppointmentStatus.REQUESTED });
+  });
 
   it('accepts a same-day 4 PM request just before the Manila cutoff', async () => {
     mockBookableOfficeSlot();
