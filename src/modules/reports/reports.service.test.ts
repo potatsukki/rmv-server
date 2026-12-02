@@ -263,12 +263,10 @@ describe('dashboard pending payment projects', () => {
 
       const summary = await getDashboardSummary('customer-1', ['customer']);
 
-      // p1 (due stages), p2 (needs a payment plan), p4 (design fee), p6 (revision fee) + 2 ocular fees
-      expect(summary.pendingPayments).toBe(6);
-      expect(dashboardMocks.paymentDistinct).toHaveBeenCalledWith('stageId', {
-        stageId: { $in: ['design-fee-p4', 'design-fee-p5'] },
-        paymentStatus: 'pending_verification',
-      });
+      // p1 (due stages), p2 (needs a payment plan), p6 (revision fee) + 2 ocular fees.
+      // Old unpaid design fees are included through costing and no longer add an amount due.
+      expect(summary.pendingPayments).toBe(5);
+      expect(dashboardMocks.paymentDistinct).not.toHaveBeenCalled();
       expect(dashboardMocks.appointmentCount).toHaveBeenCalledWith(expect.objectContaining({
         customerId: 'customer-1',
         type: 'ocular',

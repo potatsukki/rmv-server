@@ -28,7 +28,7 @@ import {
   AppointmentStatus, AppointmentType, CashCollectionStatus, PaymentMethod, PaymentStageStatus, Role,
 } from '../../utils/constants.js';
 import { emitRoleEvent, emitUserEvent } from '../notifications/socket.service.js';
-import { collectDesignFeeOnSite, collectOcularFeeOnSite } from './onsite-fee.service.js';
+import { collectOcularFeeOnSite } from './onsite-fee.service.js';
 import { listCashCollections, listDiscrepancies, receiveCash, resolveDiscrepancy } from './cash.service.js';
 import { getDashboardSummary } from '../reports/reports.service.js';
 
@@ -115,9 +115,13 @@ describe.runIf(Boolean(MONGO_URI))('cash to receive: dashboard count = Cash Flow
     const project = await Project.create({
       projectNumber: `PRJ-2026-${String(Math.floor(Math.random() * 90000) + 10000)}`, customerId, salesStaffId,
       title: 'Terrace railing', serviceType: 'railings', ocularAppointmentId: ocular._id,
-      designFee: { amount: 1000, status: 'pending', dueAt: new Date() },
+      designFee: { amount: 1000, status: 'verified', paidAt: new Date(), method: 'cash' },
     });
-    return (await collectDesignFeeOnSite(String(project._id), salesStaffId, { customerAcknowledgedInPerson: true })).collection;
+    // Historical money already collected before design work moved into costing.
+    const payment = await Payment.create({ projectId: project._id, customerId, stageId: `design-fee-${project._id}`,
+      method: PaymentMethod.CASH, amountRequired: 1000, amountPaid: 1000, status: PaymentStageStatus.VERIFIED, paymentStatus: 'paid' });
+    return CashCollection.create({ appointmentId: ocular._id, salesStaffId, customerId, projectId: project._id,
+      paymentId: payment._id, feeType: 'design_fee', amountCollected: 1000, status: CashCollectionStatus.COLLECTED });
   }
 
   async function cardCount(userId: string, roles: Role[]) {

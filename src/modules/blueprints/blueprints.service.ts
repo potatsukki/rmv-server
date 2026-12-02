@@ -3,7 +3,7 @@ import {
 } from '../../models/index.js';
 import { AppError, ErrorCode } from '../../utils/appError.js';
 import {
-  assertDesignFeeAllowsBlueprint, assertRevisionFeeAllowsWork, notifyRevisionFeeDue, prepareRevisionFee,
+  assertRevisionFeeAllowsWork, notifyRevisionFeeDue, prepareRevisionFee,
 } from '../projects/design-fee.service.js';
 import {
   BlueprintStatus, BlueprintComponent, ProjectStatus,
@@ -609,7 +609,6 @@ export async function uploadBlueprint(
 ) {
   const project = await Project.findById(input.projectId);
   if (!project) throw AppError.notFound('Project not found');
-  assertDesignFeeAllowsBlueprint(project);
 
   const projectItem = await resolveProjectItemForBlueprint(project, input.projectItemId);
   const designReviewStatus = projectItem?.designReviewStatus || project.designReviewStatus || 'not_required';
@@ -644,11 +643,11 @@ export async function uploadBlueprint(
     uploadedBy,
     quotation: withWorkingDaysDuration(input.quotation),
     quotationReviewStatus: input.quotation ? 'sent_to_customer' : 'draft',
-    // Billing and design are approved automatically once the quotation is sent — the customer
-    // no longer reviews the design or clicks "Approve Billing". They can still Request
-    // Revision if the pricing looks wrong.
+    // The design was approved in Design Review, so it counts as approved once the quotation
+    // is sent. Billing is the customer's choice (user decision 2026-12-02): they either
+    // "Approve Billing" (then choose a payment plan) or "Request Revision".
     blueprintApproved: Boolean(input.quotation),
-    costingApproved: Boolean(input.quotation),
+    costingApproved: false,
   });
 
   if ([ProjectStatus.SUBMITTED, ProjectStatus.APPROVED].includes(project.status)) {
@@ -764,9 +763,8 @@ export async function uploadRevision(
     designKey,
     costingKey: isCostingRevision ? input.costingKey ?? currentBlueprint.costingKey : currentBlueprint.costingKey,
     blueprintApproved: hasNewQuotation || (isCostingRevision ? currentBlueprint.blueprintApproved : false),
-    // A new quotation is approved automatically on send (see uploadBlueprint); a
-    // costing revision without a new quotation still needs re-approval.
-    costingApproved: hasNewQuotation ? true : (isCostingRevision ? false : currentBlueprint.costingApproved),
+    // A revised quotation always goes back to the customer to approve (see uploadBlueprint).
+    costingApproved: isCostingRevision ? false : currentBlueprint.costingApproved,
     uploadedBy,
     quotation,
     quotationReviewStatus: hasNewQuotation ? 'sent_to_customer' : currentBlueprint.quotationReviewStatus,
@@ -775,11 +773,6 @@ export async function uploadRevision(
     quotationSentAt: hasNewQuotation ? new Date() : currentBlueprint.quotationSentAt,
   });
 
-  // A costing-only revision can land already fully approved (design was approved earlier,
-  // and the new quotation is auto-approved on send) — finalize that the same way approval does.
-  if (hasNewQuotation) {
-    await saveBlueprintAndSyncIfFullyApproved(blueprint, project);
-  }
 
   await AuditLog.create({
     action: AuditAction.BLUEPRINT_REVISION_UPLOADED,
@@ -1362,9 +1355,10 @@ export async function approveAndSendQuotation(
   blueprint.quotationReviewedBy = adminId as any;
   blueprint.quotationReviewedAt = new Date();
   blueprint.quotationSentAt = new Date();
-  // Billing and design are approved automatically once the quotation is sent to the customer.
+  // The design counts as approved once the quotation is sent; the customer approves the
+  // billing themselves (or requests a revision).
   blueprint.blueprintApproved = true;
-  blueprint.costingApproved = true;
+  blueprint.costingApproved = false;
   await saveBlueprintAndSyncIfFullyApproved(blueprint, project);
 
   await AuditLog.create([

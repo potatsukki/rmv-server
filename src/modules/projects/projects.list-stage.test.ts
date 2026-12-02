@@ -172,13 +172,13 @@ describe('listProjects stage and payment filters', () => {
         { _id: 'p6', status: 'cancelled', designFee: { status: 'pending' } },
       ],
       [],
-      [p1, p3],
+      [p3],
     );
 
     const result = await listProjects({ payment: 'relevant', limit: '100' }, 'customer-1', [Role.CUSTOMER]);
 
-    expect(pagedFilter().$and).toContainEqual({ _id: { $in: ['p1', 'p3', 'p4', 'p5'] } });
-    expect(result.items[0]).toMatchObject({ _id: 'p1', paymentDue: { designFee: true, needsPayment: true } });
-    expect(result.items[1]).toMatchObject({ _id: 'p3', paymentDue: { needsPlan: true, needsPayment: true } });
+    expect(pagedFilter().$and).toContainEqual({ _id: { $in: ['p3', 'p4', 'p5'] } });
+    expect(result.items.some((project: { _id: string }) => project._id === 'p1')).toBe(false);
+    expect(result.items[0]).toMatchObject({ _id: 'p3', paymentDue: { needsPlan: true, needsPayment: true } });
   });
 });

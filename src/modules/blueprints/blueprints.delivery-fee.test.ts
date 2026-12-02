@@ -29,6 +29,17 @@ beforeEach(() => {
 });
 
 describe('third-party delivery fee on the quotation', () => {
+  it('includes design work as an ordinary quotation row exactly once, with delivery and milestone totals reconciled', () => {
+    const result = buildQuotationFromDraft({
+      ...draftQuotation(),
+      lineItems: [...draftQuotation().lineItems, { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: '1000', labor: '' }],
+    }, DeliveryType.ON_SITE_INSTALLATION, { amount: 1800 } as never)!;
+    expect(result.total).toBe(22800);
+    expect(result.lineItems?.filter((row) => row.label === 'Design Fee (Layout & Blueprint)')).toEqual([
+      { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, labor: 0, amount: 1000 },
+    ]);
+    expect(result.paymentMilestones?.reduce((sum, stage) => sum + (stage.amount ?? 0), 0)).toBe(22800);
+  });
   it('bills the engineer\'s typed estimate as-is and adds it to the total', async () => {
     const delivery = await resolveDraftDeliveryFee(project, draftQuotation({ enabled: true, amount: '1,800' }));
     expect(delivery).toMatchObject({ amount: 1800, distanceKm: null, computedAmount: null, haulingTrips: 0, crewDays: 0, ratesSnapshot: [] });

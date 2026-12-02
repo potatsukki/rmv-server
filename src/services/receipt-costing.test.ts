@@ -14,6 +14,14 @@ const quotation = { total: 10000, discount: 500, fees: 1500, lineItems: [
 ] };
 
 describe('receipt costing reconciliation', () => {
+  it('prints the design work inside the approved costing total instead of adding a separate fee', () => {
+    const result = buildReceiptCosting({ total: 21000, lineItems: [
+      { label: 'Stainless railing', quantity: 1, materials: 20000, labor: 0, amount: 20000 },
+      { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, labor: 0, amount: 1000 },
+    ] }, { ...plan, baseAmount: 21000, totalAmount: 21000, designFeeCredit: 0 }, 1)!;
+    expect(result.rows.map((row) => [row.label, row.amount])).toEqual([['Stainless railing', 20000], ['Design Fee (Layout & Blueprint)', 1000]]);
+    expect(result).toMatchObject({ quotationTotal: 21000, planTotal: 21000, adjustments: [] });
+  });
   it('uses extended materials/labor once and deducts discount and fee credit before surcharge', () => {
     const result = buildReceiptCosting(quotation, { ...plan, totalAmount: 9450, surchargePercent: 5 }, 2)!;
     expect(result.rows).toEqual([

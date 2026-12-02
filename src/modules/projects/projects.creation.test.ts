@@ -292,8 +292,8 @@ describe('markOcularDone', () => {
   it('moves a For Ocular project to For Review after the ocular report is submitted', async () => {
     const project = await markOcularDone('project-1', actorId, [Role.SALES_STAFF]);
     expect(project).toMatchObject({ status: ProjectStatus.SUBMITTED, visitReportId: 'report-1' });
-    // Proceeding past the ocular makes the design fee due before the blueprint.
-    expect(mocks.openDesignFee).toHaveBeenCalledWith(project._id);
+    // Design work is now part of costing; completing the ocular must not open a separate fee.
+    expect(mocks.openDesignFee).not.toHaveBeenCalled();
     expect(mocks.projectFindOneAndUpdate).toHaveBeenCalledWith(
       { _id: 'project-1', status: ProjectStatus.DRAFT, ocularAppointmentId: 'ocular-1' },
       expect.anything(),

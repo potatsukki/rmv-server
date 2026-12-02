@@ -41,7 +41,7 @@ export async function checkGcashReference(referenceNumber: string) {
   return { available: !(await isGcashReferenceUsed(referenceNumber)) };
 }
 
-export async function resolveGcashTarget(target: GcashTarget, customerId: string, session?: ClientSession, readOnly = false) {
+export async function resolveGcashTarget(target: GcashTarget, customerId: string, session?: ClientSession, readOnly = false, reviewExistingDesignPayment = false) {
   if (target.bookingId) {
     const booking = await Appointment.findById(target.bookingId).session(session ?? null);
     if (!booking) throw AppError.notFound('Booking not found');
@@ -53,12 +53,13 @@ export async function resolveGcashTarget(target: GcashTarget, customerId: string
     if (amount <= 0) throw AppError.badRequest('No payment is required for this booking');
     return { booking, amount, stageId: `ocular-${booking._id}`, key: `booking:${booking._id}`, reference: booking.appointmentNumber || booking._id.toString() };
   }
-  // Design fee: a separate payment made before the blueprint, keyed "design-fee-<projectId>".
+  // Historical design fees support reads and review of existing proofs. New payments use costing.
   if (target.stageId?.startsWith(DESIGN_FEE_STAGE_PREFIX)) {
     const projectId = target.stageId.slice(DESIGN_FEE_STAGE_PREFIX.length);
     const project = /^[a-f\d]{24}$/i.test(projectId) ? await Project.findById(projectId).session(session ?? null) : null;
     if (!project) throw AppError.notFound('Project not found');
     if (project.customerId.toString() !== customerId) throw AppError.forbidden('You can only pay for your own project');
+    if (!readOnly && !reviewExistingDesignPayment) throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
     const fee = project.designFee;
     if (!fee || !['pending', 'verified'].includes(String(fee.status))) throw AppError.badRequest('This project has no design fee to pay');
     const awaitingReview = Boolean(await Payment.exists({ stageId: target.stageId, paymentStatus: 'pending_verification' }).session(session ?? null));
@@ -253,7 +254,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
     if (!payment || payment.method !== (recordCash ? PaymentMethod.CASH : PaymentMethod.GCASH)) throw AppError.notFound('Payment not found');
     if (payment.paymentStatus !== (recordCash ? 'unpaid' : 'pending_verification')) throw AppError.conflict('This payment has already been reviewed');
     if (decision === 'paid' && payment.duplicateReference) throw AppError.conflict(DUPLICATE_REFERENCE_MESSAGE);
-    const scope = await resolveGcashTarget(payment.bookingId ? { bookingId: payment.bookingId.toString() } : { stageId: payment.stageId }, payment.customerId!.toString(), session);
+    const scope = await resolveGcashTarget(payment.bookingId ? { bookingId: payment.bookingId.toString() } : { stageId: payment.stageId }, payment.customerId!.toString(), session, false, true);
     if (scope.booking?.ocularFeePaid || scope.stage?.status === PaymentStageStatus.VERIFIED || scope.designFeePaid) throw AppError.conflict('Payment is already paid');
     if (recordCash && scope.designFee) throw AppError.badRequest('Record cash design fees from the Project Fees queue');
     if (recordCash) {

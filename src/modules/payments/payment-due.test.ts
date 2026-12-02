@@ -49,7 +49,7 @@ describe('getProjectPaymentDue', () => {
     });
   });
 
-  it('flags design fees unless a GCash proof is waiting for review', async () => {
+  it('does not request a separate design fee even on old pending projects', async () => {
     mocks.paymentDistinct.mockReturnValue(exec(['design-fee-p2']));
 
     const due = await getProjectPaymentDue([
@@ -58,13 +58,10 @@ describe('getProjectPaymentDue', () => {
       { _id: 'p3', status: 'blueprint', designFee: { status: 'verified' } },
     ]);
 
-    expect(due.get('p1')?.designFee).toBe(true);
+    expect(due.get('p1')?.designFee).toBe(false);
     expect(due.get('p2')?.designFee).toBe(false);
     expect(due.get('p3')?.needsPayment).toBe(false);
-    expect(mocks.paymentDistinct).toHaveBeenCalledWith('stageId', {
-      stageId: { $in: ['design-fee-p1', 'design-fee-p2'] },
-      paymentStatus: 'pending_verification',
-    });
+    expect(mocks.paymentDistinct).not.toHaveBeenCalled();
   });
 
   it('flags revision fees and approved projects without a payment plan', async () => {

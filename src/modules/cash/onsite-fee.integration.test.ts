@@ -1,6 +1,6 @@
 /**
  * On-site cash during the ocular visit, against a REAL, throwaway MongoDB database:
- * the sales staff records the ocular fee and the design fee in cash (paid at once, receipt issued),
+ * the sales staff records the ocular fee in cash, while separate design-fee collection is refused,
  * then the cashier receives the turnover in Cash Flow (exact amount → received, short → discrepancy).
  *
  * Skipped unless RMV_MONGO_TEST_URI points at a local database, e.g.
@@ -30,7 +30,6 @@ import {
 import { collectDesignFeeOnSite, collectOcularFeeOnSite } from './onsite-fee.service.js';
 import { receiveCash, resolveDiscrepancy } from './cash.service.js';
 import { recordBookingCash } from '../payments/gcash.service.js';
-import { assertDesignFeeAllowsBlueprint } from '../projects/design-fee.service.js';
 
 const MONGO_URI = process.env.RMV_MONGO_TEST_URI;
 
@@ -130,40 +129,19 @@ describe.runIf(Boolean(MONGO_URI))('on-site cash during the ocular visit (real d
     await expect(collectOcularFeeOnSite(String(ocular._id), salesId, {})).rejects.toThrow('already paid');
   });
 
-  it('records the design fee after the ocular visit, so the blueprint can start', async () => {
+  it('refuses separate design-fee cash collection after the move to costing', async () => {
     const ocular = await ocularInProgress();
     await Appointment.updateOne({ _id: ocular._id }, { $set: { status: AppointmentStatus.COMPLETED } });
-    // The project stays with its own sales staff; the ocular visit was handed over to salesId.
     const project = await Project.create({
       projectNumber: 'PRJ-2026-09001', customerId, salesStaffId: otherSalesId, title: 'Terrace railing',
       serviceType: 'railings', ocularAppointmentId: ocular._id,
       designFee: { amount: 1000, status: 'pending', dueAt: new Date() },
     });
-
-    await expect(collectDesignFeeOnSite(String(project._id), salesId, {})).rejects.toThrow('non-refundable');
-    const result = await collectDesignFeeOnSite(String(project._id), salesId, { customerAcknowledgedInPerson: true });
-    expect(result.collectionNumber).toMatch(/^CC-\d{4}-\d{5}$/);
-
-    const saved = await Project.findById(project._id).lean();
-    expect(saved?.designFee).toMatchObject({ status: 'verified', method: 'cash', acknowledgedVia: 'in_person' });
-    expect(saved?.designFee?.receiptNumber).toBeUndefined();
-    expect(() => assertDesignFeeAllowsBlueprint(saved!)).not.toThrow();
-
-    const payment = await Payment.findOne({ stageId: `design-fee-${project._id}` }).lean();
-    expect(payment).toMatchObject({ paymentStatus: 'paid', amountPaid: 1000 });
-    expect(payment?.receiptNumber).toBeUndefined();
-    expect(payment!.evidenceTrail.at(-1)).toMatchObject({ source: 'sales_staff_onsite_cash' });
-
-    const collection = await CashCollection.findOne({ projectId: project._id });
-    expect(collection).toMatchObject({ feeType: 'design_fee', amountCollected: 1000, status: CashCollectionStatus.COLLECTED });
-    expect(String(collection?.appointmentId)).toBe(String(ocular._id));
-
-    // The cashier receives the cash: now the official receipt is issued, in the cashier's name.
-    await receiveCash(String(collection!._id), { amountReceived: 1000 }, cashierId);
-    const receipted = await Payment.findOne({ stageId: `design-fee-${project._id}` }).lean();
-    expect(receipted?.receiptNumber).toMatch(/^RMV-\d{4}-\d{5}$/);
-    expect((await Project.findById(project._id).lean())?.designFee?.receiptNumber).toBe(receipted?.receiptNumber);
-    expect((await CashCollection.findById(collection!._id).lean())?.receiptNumber).toBe(receipted?.receiptNumber);
+    await expect(collectDesignFeeOnSite(String(project._id), salesId, { customerAcknowledgedInPerson: true }))
+      .rejects.toThrow('included in the project costing');
+    expect(await CashCollection.countDocuments({ projectId: project._id })).toBe(0);
+    expect(await Payment.countDocuments({ stageId: `design-fee-${project._id}` })).toBe(0);
+    expect((await Project.findById(project._id).lean())?.designFee?.status).toBe('pending');
   });
 
   it('issues the official receipt when the cashier receives the turnover; a short amount waits for the admin', async () => {
