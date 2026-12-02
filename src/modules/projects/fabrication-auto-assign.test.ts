@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   paymentFind: vi.fn(),
   paid: vi.fn(),
   paidReservations: vi.fn(),
+  paidAutoReservations: vi.fn(),
+  moveReservation: vi.fn(),
   reconcile: vi.fn(),
   announce: vi.fn(),
   workload: vi.fn(),
@@ -22,17 +24,20 @@ vi.mock('../../models/index.js', () => ({
 vi.mock('./fabrication-start.js', () => ({
   hasRequiredInitialFabricationPayment: mocks.paid,
   paidReservations: mocks.paidReservations,
+  paidAutoReservations: mocks.paidAutoReservations,
   reconcileFabricationStart: mocks.reconcile,
   announceReservedProjectStart: mocks.announce,
 }));
 vi.mock('./projects.service.js', () => ({
   listFabricationStaffWorkload: mocks.workload,
   autoAssignFabricationLead: mocks.assignLead,
+  moveAutoReservation: mocks.moveReservation,
 }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 import {
-  autoAssignWaitingFabricationProjects, listProjectsWaitingForFabricator, pickAutoAssignLead, startReadyReservations,
+  autoAssignWaitingFabricationProjects, listProjectsWaitingForFabricator, moveAutoReservationsToFreeLeads, pickAutoAssignLead,
+  startReadyReservations,
 } from './fabrication-auto-assign.js';
 import { FabricationStatus, PaymentStageStatus, ProjectStatus } from '../../utils/constants.js';
 
@@ -61,6 +66,8 @@ beforeEach(() => {
   mocks.paymentFind.mockReturnValue([]);
   mocks.paid.mockResolvedValue(true);
   mocks.paidReservations.mockResolvedValue([]);
+  mocks.paidAutoReservations.mockResolvedValue([]);
+  mocks.moveReservation.mockResolvedValue({ _id: 'moved' });
   mocks.reconcile.mockResolvedValue({ project: null, paymentReady: true, activated: false });
   mocks.announce.mockResolvedValue(undefined);
   mocks.workload.mockResolvedValue([]);
@@ -103,6 +110,75 @@ describe('pickAutoAssignLead', () => {
     const onHold = member({ _id: 'cy', reservedProjects: [{ _id: 'h', projectNumber: 'PRJ-8', title: 'Rail', role: 'lead', paid: false }] });
     expect(pickAutoAssignLead([spokenFor, onHold])).toEqual({ member: onHold, reason: { kind: 'free' } });
     expect(pickAutoAssignLead([spokenFor])).toBeNull();
+  });
+});
+
+describe('pickAutoAssignLead with allowBusy (nearest deadline, 2026-12-02)', () => {
+  const workshop = (id: string, date: string | null) => ({
+    ...qcProject, _id: id, projectNumber: id, currentStage: FabricationStatus.WELDING, nearCompletion: false,
+    estimatedCompletionDate: date ? new Date(date) : null,
+  });
+
+  it('reserves for the first busy one (server order = nearest deadline), naming the project holding them', () => {
+    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-J', '2026-12-10')] });
+    const pedro = member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-P', '2026-12-18')] });
+    expect(pickAutoAssignLead([juan, pedro])).toBeNull();
+    expect(pickAutoAssignLead([juan, pedro], { allowBusy: true })).toEqual({
+      member: juan,
+      reason: {
+        kind: 'nearest_deadline',
+        fromProject: { _id: 'PRJ-J', projectNumber: 'PRJ-J', title: 'Gate', stage: FabricationStatus.WELDING, estimatedCompletionDate: new Date('2026-12-10') },
+      },
+    });
+  });
+
+  it('still prefers someone free or finishing, and skips away people and anyone with a paid next project', () => {
+    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', hasPaidReservation: true, activeProjects: [workshop('PRJ-J', '2026-12-10')] });
+    const away = member({ _id: 'away', workloadStatus: 'on_leave' });
+    const pedro = member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-P', '2026-12-18')] });
+    const finishing = member({ _id: 'fin', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject] });
+    expect(pickAutoAssignLead([juan, away, pedro], { allowBusy: true })?.member._id).toBe('pedro');
+    expect(pickAutoAssignLead([juan, away, pedro, finishing], { allowBusy: true })?.reason.kind).toBe('nearest_completion');
+    expect(pickAutoAssignLead([juan, away], { allowBusy: true })).toBeNull();
+  });
+
+  it('names the project still in the workshop, not an earlier-dated one already at Quality Check', () => {
+    const atQc = { ...qcProject, _id: 'qc', estimatedCompletionDate: new Date('2026-12-03') };
+    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [atQc, workshop('PRJ-J', '2026-12-10')] });
+    expect(pickAutoAssignLead([juan], { allowBusy: true })?.reason).toMatchObject({ kind: 'nearest_deadline', fromProject: { _id: 'PRJ-J' } });
+  });
+});
+
+describe('moveAutoReservationsToFreeLeads', () => {
+  const reservation = { _id: 'p-1', projectNumber: 'PRJ-1', fabricationLeadId: 'juan', createdAt: new Date('2026-12-01') };
+
+  it('moves a system reservation to someone who became free first', async () => {
+    mocks.paidAutoReservations.mockResolvedValue([reservation]);
+    mocks.workload.mockResolvedValue([
+      member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject] }),
+      member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy' }),
+    ]);
+    await expect(moveAutoReservationsToFreeLeads('sweep')).resolves.toBe(1);
+    expect(mocks.moveReservation).toHaveBeenCalledWith('p-1', 'juan', 'pedro', expect.objectContaining({ kind: 'nearest_completion' }));
+  });
+
+  it('keeps its lead when nobody is free, or when the lead is no longer busy (it starts for them)', async () => {
+    mocks.paidAutoReservations.mockResolvedValue([reservation]);
+    mocks.workload.mockResolvedValue([
+      member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy' }),
+      member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'busy' }),
+    ]);
+    await expect(moveAutoReservationsToFreeLeads('sweep')).resolves.toBe(0);
+    mocks.workload.mockResolvedValue([member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'finishing' }), member({ _id: 'free' })]);
+    await expect(moveAutoReservationsToFreeLeads('sweep')).resolves.toBe(0);
+    expect(mocks.moveReservation).not.toHaveBeenCalled();
+  });
+
+  it('never throws when a move fails', async () => {
+    mocks.paidAutoReservations.mockResolvedValue([reservation]);
+    mocks.workload.mockResolvedValue([member({ _id: 'free' }), member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy' })]);
+    mocks.moveReservation.mockRejectedValue(new Error('lock held'));
+    await expect(moveAutoReservationsToFreeLeads('sweep')).resolves.toBe(0);
   });
 });
 
@@ -182,16 +258,18 @@ describe('autoAssignWaitingFabricationProjects', () => {
     expect(mocks.assignLead).toHaveBeenCalledWith('p-1', 'lance', expect.objectContaining({ kind: 'nearest_completion' }));
   });
 
-  it('stops when nobody is free or finishing, so the rest keep waiting', async () => {
-    mocks.projectFind.mockReturnValue([{ _id: 'p-1' }, { _id: 'p-2' }]);
+  it('reserves for the busy one with the nearest deadline when nobody is free, and stops once each has a paid next project', async () => {
+    mocks.projectFind.mockReturnValue([{ _id: 'p-1' }, { _id: 'p-2' }, { _id: 'p-3' }]);
     mocks.planFind.mockReturnValue([]);
     mocks.workload
       .mockResolvedValueOnce([member({ _id: 'free' })])
-      .mockResolvedValueOnce([member({ _id: 'free', workloadStatus: 'busy', teamStatus: 'busy' })]);
+      .mockResolvedValueOnce([member({ _id: 'free', workloadStatus: 'busy', teamStatus: 'busy' })])
+      .mockResolvedValueOnce([member({ _id: 'free', workloadStatus: 'busy', teamStatus: 'busy', hasPaidReservation: true })]);
 
-    await expect(autoAssignWaitingFabricationProjects('payment_verified')).resolves.toBe(1);
-    expect(mocks.assignLead).toHaveBeenCalledTimes(1);
-    expect(mocks.assignLead).toHaveBeenCalledWith('p-1', 'free', { kind: 'free' });
+    await expect(autoAssignWaitingFabricationProjects('payment_verified')).resolves.toBe(2);
+    expect(mocks.assignLead).toHaveBeenCalledTimes(2);
+    expect(mocks.assignLead).toHaveBeenNthCalledWith(1, 'p-1', 'free', { kind: 'free' });
+    expect(mocks.assignLead).toHaveBeenNthCalledWith(2, 'p-2', 'free', expect.objectContaining({ kind: 'nearest_deadline' }));
   });
 
   it('skips a project whose assignment fails or was taken meanwhile, and never throws', async () => {

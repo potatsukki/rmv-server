@@ -58,7 +58,8 @@ export async function findFabricationTeamProblems(): Promise<FabricationTeamProb
   const overlaps = overlapping.map(([staffId, projects]) => ({ staffId, name: names.get(staffId) || 'A fabricator', projects }));
 
   const repeated = await AuditLog.aggregate<{ _id: unknown; count: number }>([
-    { $match: { action: AuditAction.FABRICATION_ASSIGNED, 'details.automatic': true } },
+    // A system reservation moved to someone free first (2026-12-02) is not a second assignment.
+    { $match: { action: AuditAction.FABRICATION_ASSIGNED, 'details.automatic': true, 'details.change': { $ne: 'auto_reservation_moved' } } },
     { $group: { _id: '$targetId', count: { $sum: 1 } } },
     { $match: { count: { $gt: 1 } } },
   ]);

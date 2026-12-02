@@ -5,11 +5,12 @@ import { PaymentStageStatus, ProjectStatus, StaffAvailabilityStatus } from '../.
 import { logger } from '../../utils/logger.js';
 import { deadlineTime } from './fabrication-deadline.js';
 import {
-  announceReservedProjectStart, hasRequiredInitialFabricationPayment, paidReservations, reconcileFabricationStart,
+  announceReservedProjectStart, hasRequiredInitialFabricationPayment, paidAutoReservations, paidReservations, reconcileFabricationStart,
 } from './fabrication-start.js';
 import {
   autoAssignFabricationLead,
   listFabricationStaffWorkload,
+  moveAutoReservation,
   type FabricationAutoAssignReason,
 } from './projects.service.js';
 
@@ -18,33 +19,48 @@ import {
 // eligible project has the earliest deadline. Quality Check also qualifies regardless of date.
 // QA 2026-11-30: a team chosen by hand before the start is a reservation. Once paid, the project
 // waits for its lead and is that lead's next project, before anything in the general line.
+// 2026-12-02 ("nearest sa deadline", deadline = start + engineer working days): when nobody is
+// free, the project is reserved at once for the busy fabricator whose workshop project has the
+// nearest deadline. It starts at that deadline or Quality Check, or moves to someone free first.
 
 type WorkloadMember = Awaited<ReturnType<typeof listFabricationStaffWorkload>>[number];
 
 const isAway = (member: WorkloadMember) => member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable';
 
+const isTeamProject = (project: WorkloadMember['activeProjects'][number]) => project.roles.some((role) => role !== 'delivery_crew');
+
+function fromProject(project: WorkloadMember['activeProjects'][number] | undefined) {
+  return { _id: project?._id ?? '', projectNumber: project?.projectNumber, title: project?.title, stage: project?.currentStage ?? null, estimatedCompletionDate: project?.estimatedCompletionDate ?? null };
+}
+
 /**
- * The next lead from the workload list (already sorted free → nearest completion → busy → away):
- * the first person not on leave / unavailable whose team projects all qualify by deadline or QC and who
- * has no paid reservation waiting for them (that one is their next project).
+ * The next lead from the workload list (already sorted free → nearest completion → busy by deadline
+ * → away): the first person not on leave / unavailable whose team projects all qualify by deadline
+ * or QC and who has no paid reservation waiting for them (that one is their next project).
+ * `allowBusy` (a paid project nobody free can take): otherwise the busy one whose workshop project
+ * has the nearest deadline (undated last); the project is reserved for them.
  */
-export function pickAutoAssignLead(staff: WorkloadMember[]): { member: WorkloadMember; reason: FabricationAutoAssignReason } | null {
-  const member = staff.find((candidate) => !isAway(candidate)
-    && candidate.teamStatus !== 'busy'
-    && !candidate.hasPaidReservation);
-  if (!member) return null;
+export function pickAutoAssignLead(
+  staff: WorkloadMember[],
+  options: { allowBusy?: boolean } = {},
+): { member: WorkloadMember; reason: FabricationAutoAssignReason } | null {
+  const candidates = staff.filter((candidate) => !isAway(candidate) && !candidate.hasPaidReservation);
+  const member = candidates.find((candidate) => candidate.teamStatus !== 'busy');
+  if (!member) {
+    const busy = options.allowBusy ? candidates[0] : undefined;
+    if (!busy) return null;
+    // The workshop project holding them: the latest deadline among those not yet eligible.
+    const holding = busy.activeProjects
+      .filter((project) => !project.nearCompletion && isTeamProject(project))
+      .sort((a, b) => deadlineTime(b.estimatedCompletionDate) - deadlineTime(a.estimatedCompletionDate))[0];
+    return { member: busy, reason: { kind: 'nearest_deadline', fromProject: fromProject(holding) } };
+  }
   if (member.teamStatus === 'free') return { member, reason: { kind: 'free' } };
 
   const from = member.activeProjects
-    .filter((project) => project.nearCompletion && project.roles.some((role) => role !== 'delivery_crew'))
+    .filter((project) => project.nearCompletion && isTeamProject(project))
     .sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate))[0];
-  return {
-    member,
-    reason: {
-      kind: 'nearest_completion',
-      fromProject: { _id: from?._id ?? '', projectNumber: from?.projectNumber, title: from?.title, stage: from?.currentStage ?? null, estimatedCompletionDate: from?.estimatedCompletionDate ?? null },
-    },
-  };
+  return { member, reason: { kind: 'nearest_completion', fromProject: fromProject(from) } };
 }
 
 /**
@@ -131,6 +147,32 @@ export async function startReadyReservations(trigger: string): Promise<number> {
 }
 
 /**
+ * Paid projects the system reserved for a busy lead, oldest first, go to someone who became free
+ * (or reached a deadline / QC) first. Their old lead is still in the workshop at this point:
+ * startReadyReservations just ran and started the ones whose lead is free.
+ */
+export async function moveAutoReservationsToFreeLeads(trigger: string): Promise<number> {
+  const reserved = await inReadyOrder(await paidAutoReservations());
+  let moved = 0;
+  for (const project of reserved) {
+    const fromLeadId = String(project.fabricationLeadId);
+    const staff = await listFabricationStaffWorkload();
+    if (staff.find((member) => member._id === fromLeadId)?.teamStatus !== 'busy') continue;
+    const pick = pickAutoAssignLead(staff);
+    if (!pick) break; // Nobody free: every reservation keeps its lead.
+    try {
+      if (await moveAutoReservation(String(project._id), fromLeadId, pick.member._id, pick.reason)) {
+        moved += 1;
+        logger.info(`Moved ${project.projectNumber || project._id} from ${fromLeadId} to ${pick.member._id} (${trigger}, ${pick.reason.kind})`);
+      }
+    } catch (error) {
+      logger.warn(`Could not move the reservation of ${project.projectNumber || project._id} (${trigger})`, error);
+    }
+  }
+  return moved;
+}
+
+/**
  * Starts the paid reservations whose lead is free, then gives every waiting paid project a lead
  * while someone qualifies. Safe to call any time and from several places at once (each start or
  * assignment re-checks under the fabricator's lock and only fills an empty lead). Never throws: a
@@ -140,11 +182,12 @@ export async function autoAssignWaitingFabricationProjects(trigger: string): Pro
   let assigned = 0;
   try {
     assigned += await startReadyReservations(trigger);
+    assigned += await moveAutoReservationsToFreeLeads(trigger);
     const waiting = await listProjectsWaitingForFabricator();
     for (const project of waiting) {
       // Fresh each time: the previous pick is now busy with the project it just got.
-      const pick = pickAutoAssignLead(await listFabricationStaffWorkload());
-      if (!pick) break; // Nobody free or finishing: the rest wait for the next trigger.
+      const pick = pickAutoAssignLead(await listFabricationStaffWorkload(), { allowBusy: true });
+      if (!pick) break; // Nobody left (away, or each already has a paid next project): the rest wait.
       try {
         const result = await autoAssignFabricationLead(String(project._id), pick.member._id, pick.reason);
         if (result) {

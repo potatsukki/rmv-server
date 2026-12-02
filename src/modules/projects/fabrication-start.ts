@@ -72,6 +72,18 @@ export async function paidReservations(leadIds?: string[]) {
   return reserved.filter((project) => paid.has(String(project._id)));
 }
 
+/** Paid reservations the SYSTEM made (nearest deadline), which may move to someone free first. */
+export async function paidAutoReservations() {
+  const reserved = await Project.find({
+    status: ProjectStatus.PAYMENT_PENDING,
+    fabricationLeadId: { $ne: null },
+    fabricationAutoAssignedAt: { $ne: null },
+  }).select('_id projectNumber title fabricationLeadId createdAt').lean();
+  if (!reserved.length) return [];
+  const paid = await paidProjectIds(reserved.map((project) => project._id));
+  return reserved.filter((project) => paid.has(String(project._id)));
+}
+
 export async function enterPaymentPending(project: { _id: Types.ObjectId; status: ProjectStatus }) {
   if (project.status === ProjectStatus.PAYMENT_PENDING) return;
   projectStateMachine.assertTransition(project.status, ProjectStatus.PAYMENT_PENDING);

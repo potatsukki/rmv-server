@@ -329,16 +329,12 @@ describe.runIf(Boolean(MONGO_URI))('project ocular flow on a real database (PRJ-
     expect(await listedIds(salesId)).not.toContain(ocularId);
   });
 
-  it('refuses another ocular staff, and the project staff when they already have an appointment at that time', async () => {
-    const otherSalesId = String((await createUser('salesstaff02@example.test', [Role.SALES_STAFF]))._id);
+  it('refuses the project staff when they already have an appointment at that time', async () => {
+    // Another sales staff exists, but the visit never goes to them (no staff choice).
+    await createUser('salesstaff02@example.test', [Role.SALES_STAFF]);
     const otherCustomer = await createUser('customer02@example.test', [Role.CUSTOMER]);
     const { consultationId, reportId } = await completeConsultation();
     const projectId = await createProjectWithContract(consultationId, reportId);
-
-    // Only an appointment agent can hand the visit to someone else (after it is scheduled).
-    await expect(projects.scheduleProjectOcular(projectId, {
-      date: '2026-11-16', slotCode: '09:00', ...SITE, salesStaffId: otherSalesId,
-    } as never, salesId, [Role.SALES_STAFF])).rejects.toThrow('appointment agent can reassign');
 
     await Appointment.create({
       customerId: otherCustomer._id, type: AppointmentType.OFFICE, date: '2026-11-16', slotCode: '09:00',

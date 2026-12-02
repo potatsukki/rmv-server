@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SLOT_CODES } from '../../utils/constants.js';
-import { describeOcularSchedule, describeOcularSchedulesBySlot } from './travel-time.js';
+import { AppointmentType } from '../../utils/constants.js';
+import { byBusyStart, describeOcularSchedule, describeOcularSchedulesBySlot, staffBusyReason } from './travel-time.js';
 
 describe('describeOcularSchedule (the schedule every screen shows)', () => {
   it('the QA site, 48 min / 41 km at 10:00: prep 7:45, leave 8:00, measure 10:00–11:30, back 1:30 PM', () => {
@@ -54,5 +55,39 @@ describe('describeOcularSchedulesBySlot (Schedule Ocular dialog, before a time i
 
   it('is empty without a route', () => {
     expect(describeOcularSchedulesBySlot(undefined)).toEqual({});
+  });
+});
+
+// 2026-12-03 (Kendl, Dec 7): say why a time is taken instead of only "Staff unavailable".
+describe('staffBusyReason (why one staff member cannot take a time)', () => {
+  const ocularA = { type: AppointmentType.OCULAR, slotCode: '10:00', travelDurationMinutes: 30, distanceKm: 15.3 };
+  const farSite = { type: AppointmentType.OCULAR, travelDurationMinutes: 60, distanceKm: 24.1 };
+
+  it('1 PM at a 24 km site needs 10:45 AM, while the 10 AM ocular keeps the staff until 1:00 PM', () => {
+    expect(staffBusyReason(ocularA, { ...farSite, slotCode: '13:00' })).toEqual({
+      type: 'ocular', slotCode: '10:00', busyFrom: '8:15 AM', busyUntil: '1:00 PM',
+      needsFrom: '10:45 AM', needsUntil: '4:30 PM', busyFirst: true,
+    });
+  });
+
+  it('9 AM would need the staff from 6:45 AM, and the other ocular starts preparing at 8:15 AM', () => {
+    expect(staffBusyReason(ocularA, { ...farSite, slotCode: '09:00' }))
+      .toMatchObject({ needsFrom: '6:45 AM', needsUntil: '12:30 PM', busyFrom: '8:15 AM', busyFirst: false });
+  });
+
+  it('an ocular with no site pin takes the whole day', () => {
+    expect(staffBusyReason({ type: AppointmentType.OCULAR, slotCode: '10:00' }, { ...farSite, slotCode: '16:00' }))
+      .toMatchObject({ busyFrom: null, busyUntil: null, busyFirst: true });
+  });
+
+  it('a consultation is busy for its one-hour slot', () => {
+    expect(staffBusyReason({ type: AppointmentType.OFFICE, slotCode: '14:00' }, { ...farSite, slotCode: '13:00' }))
+      .toMatchObject({ type: 'office', busyFrom: '2:00 PM', busyUntil: '3:00 PM', busyFirst: false });
+  });
+
+  it('orders busy times earliest first, a whole-day ocular first', () => {
+    const office = { type: AppointmentType.OFFICE, slotCode: '09:00' };
+    const noPin = { type: AppointmentType.OCULAR, slotCode: '15:00' };
+    expect(byBusyStart([office, ocularA, noPin])).toEqual([noPin, ocularA, office]);
   });
 });

@@ -74,7 +74,7 @@ import {
 } from './fabrication-start.js';
 import {
   ACTIVE_FABRICATION_STATUSES, WORKSHOP_STATUSES, assertDeliveryCrewFree, assertDeliveryDateAllowed, assertFabricatorsFree,
-  deliveryDateUnlockStage, fabricationTrackProgress, isDeliveryDateUnlocked, lockFabricators, manilaToday, readableDay,
+  deliveryDateUnlockStage, fabricationTrackProgress, findWorkshopConflicts, isDeliveryDateUnlocked, lockFabricators, manilaToday, readableDay,
 } from './fabrication-scheduling.js';
 import { emitFabricationTeamChanged } from './fabrication-realtime.js';
 import { triggerFabricationAutoAssign } from './fabrication-auto-assign-trigger.js';
@@ -1155,9 +1155,6 @@ async function scheduleProjectOcularLocked(
   // admin) can hand it to someone else afterwards, from the appointment (reassignAppointmentSales).
   // prepareProjectOcularSchedule checks they are free for the visit's busy time: from leaving the
   // shop until back, from the site's route.
-  if (input.salesStaffId && input.salesStaffId !== projectSalesStaffId) {
-    throw AppError.badRequest('The project\'s own sales staff takes the ocular visit. An appointment agent can reassign it after it is scheduled.');
-  }
   const ocularSite = await resolveOcularVisitData(AppointmentType.OCULAR, input.formattedAddress, input.customerLocation);
   const salesStaffId = await prepareProjectOcularSchedule({
     customerId,
@@ -2403,16 +2400,29 @@ async function assertFabricationTeamAssignable(project: { _id: Types.ObjectId; s
   }
 }
 
-/** Why the system picked this lead: free now, or their project reached Quality Check first. */
+type AutoAssignFromProject = { _id: string; projectNumber?: string; title?: string; stage?: string | null; estimatedCompletionDate?: Date | string | null };
+
+/**
+ * Why the system picked this lead: free now, their project reached its deadline / Quality Check, or
+ * (2026-12-02, nobody free) their workshop project has the nearest deadline: the project is reserved
+ * for them and starts when that project reaches its deadline or Quality Check.
+ */
 export type FabricationAutoAssignReason =
   | { kind: 'free' }
-  | { kind: 'nearest_completion'; fromProject: { _id: string; projectNumber?: string; title?: string; stage?: string | null; estimatedCompletionDate?: Date | string | null } };
+  | { kind: 'nearest_completion'; fromProject: AutoAssignFromProject }
+  | { kind: 'nearest_deadline'; fromProject: AutoAssignFromProject };
 
 const stageText = (stage?: string | null) => (stage ? stage.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()) : 'Quality Check');
 
 function autoAssignReasonText(reason: FabricationAutoAssignReason) {
   if (reason.kind === 'free') return 'they were free';
   const from = reason.fromProject;
+  if (reason.kind === 'nearest_deadline') {
+    const name = from.projectNumber || from.title || 'their current project';
+    return from.estimatedCompletionDate
+      ? `${name} has the nearest deadline (${readableDay(manilaToday(new Date(from.estimatedCompletionDate)))})`
+      : `nobody was free and ${name} has no deadline set yet`;
+  }
   return from.estimatedCompletionDate
     ? `${from.projectNumber || from.title || 'their current project'} qualifies for the next project (deadline ${readableDay(manilaToday(new Date(from.estimatedCompletionDate)))})`
     : `${from.projectNumber || from.title || 'their current project'} reached ${stageText(from.stage)}`;
@@ -2432,6 +2442,8 @@ async function finishFabricationTeamAssignment(
     previousLeadId?: string | null;
     previousAssistantIds?: string[];
     automatic?: FabricationAutoAssignReason & { leadName: string };
+    /** A system reservation moved from this busy lead to a free one (2026-12-02); not a second assignment. */
+    movedFromLeadId?: string;
     /** The fabricator locks this save holds; the start below reuses them. */
     locks?: SalesDayLocks;
     ip?: string;
@@ -2472,8 +2484,9 @@ async function finishFabricationTeamAssignment(
       ...(start.waitingFor ? { waitingForProjectNumber: start.waitingFor.projectNumber } : {}),
       ...(automatic ? {
         automatic: true,
+        ...(options.movedFromLeadId ? { change: 'auto_reservation_moved', movedFromLeadId: options.movedFromLeadId } : {}),
         reason: automatic.kind,
-        ...(automatic.kind === 'nearest_completion' ? {
+        ...(automatic.kind !== 'free' ? {
           fromProjectId: automatic.fromProject._id,
           fromProjectNumber: automatic.fromProject.projectNumber,
           fromStage: automatic.fromProject.stage,
@@ -2499,9 +2512,9 @@ async function finishFabricationTeamAssignment(
     await createAndSendNotification(
       options.leadId,
       NotificationCategory.FABRICATION,
-      automatic ? 'Auto-assigned as Lead' : 'Fabrication Assignment',
+      automatic ? (options.movedFromLeadId ? 'Reserved Project Moved to You' : 'Auto-assigned as Lead') : 'Fabrication Assignment',
       automatic
-        ? automatic.kind === 'nearest_completion'
+        ? automatic.kind !== 'free'
           ? `You were assigned automatically as lead for ${projectLabel}, because ${autoAssignReasonText(automatic)}. Finish that project as usual, then start this one. Add your assistants in the project. ${updatesText}`
           : `You were assigned automatically as lead for ${projectLabel}. Add your assistants in the project. ${updatesText}`
         : `You have been assigned as lead for project "${project.title}". ${updatesText}`,
@@ -2599,10 +2612,14 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
       availabilityStatus: { $nin: [StaffAvailabilityStatus.ON_LEAVE, StaffAvailabilityStatus.UNAVAILABLE] },
     }).select('firstName lastName');
     if (!lead) return null;
-    try {
-      await assertFabricatorsFree(projectId, [leadId]);
-    } catch {
-      return null;
+    // Nearest deadline (2026-12-02): the lead may still be busy; the project is then reserved for
+    // them and starts at their deadline / Quality Check (startReservedProject keeps it waiting).
+    if (reason.kind !== 'nearest_deadline') {
+      try {
+        await assertFabricatorsFree(projectId, [leadId]);
+      } catch {
+        return null;
+      }
     }
     // A paid reservation waiting for this fabricator is their next project ("isusunod siya").
     if ((await paidReservations([leadId])).length) return null;
@@ -2615,6 +2632,77 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
     if (!project) return null;
     const leadName = `${lead.firstName ?? ''} ${lead.lastName ?? ''}`.trim() || 'A fabricator';
     return finishFabricationTeamAssignment(project, { leadId, assistantIds: [], automatic: { ...reason, leadName }, locks });
+  });
+}
+
+/**
+ * A project the SYSTEM reserved for a busy lead (nearest deadline) goes to someone who became free
+ * first, so it starts sooner (2026-12-02). A team chosen by a person is never moved (QA 2026-11-30).
+ * Returns null when nothing changed: the project started, was changed by hand, or the old lead or
+ * the new one is no longer in that state.
+ */
+export async function moveAutoReservation(projectId: string, fromLeadId: string, toLeadId: string, reason: FabricationAutoAssignReason) {
+  if (fromLeadId === toLeadId) return null;
+  return withSalesDayLocks(async (locks) => {
+    await lockFabricators(locks, [fromLeadId, toLeadId], toLeadId);
+
+    const reserved = await Project.findOne({
+      _id: projectId,
+      status: ProjectStatus.PAYMENT_PENDING,
+      fabricationLeadId: fromLeadId,
+      fabricationAutoAssignedAt: { $ne: null },
+    }).select('_id status fabricationAssistantIds');
+    if (!reserved) return null;
+    // The old lead is free now: the project starts for them (startReadyReservations).
+    if (!(await findWorkshopConflicts(projectId, [fromLeadId])).length) return null;
+
+    const lead = await User.findOne({
+      _id: toLeadId,
+      roles: Role.FABRICATION_STAFF,
+      isActive: true,
+      availabilityStatus: { $nin: [StaffAvailabilityStatus.ON_LEAVE, StaffAvailabilityStatus.UNAVAILABLE] },
+    }).select('firstName lastName');
+    if (!lead) return null;
+    try {
+      await assertFabricatorsFree(projectId, [toLeadId]);
+    } catch {
+      return null;
+    }
+    if ((await paidReservations([toLeadId])).length) return null;
+
+    const previousAssistantIds = (reserved.fabricationAssistantIds || []).map(String);
+    const project = await Project.findOneAndUpdate(
+      {
+        _id: projectId,
+        status: ProjectStatus.PAYMENT_PENDING,
+        fabricationLeadId: fromLeadId,
+        fabricationAutoAssignedAt: { $ne: null },
+        ...assistantsFilter(reserved.fabricationAssistantIds),
+      },
+      { $set: { fabricationLeadId: toLeadId, fabricationAssistantIds: [], fabricationAutoAssignedAt: new Date() } },
+      { returnDocument: 'after' },
+    );
+    if (!project) return null;
+
+    const leadName = `${lead.firstName ?? ''} ${lead.lastName ?? ''}`.trim() || 'A fabricator';
+    const saved = await finishFabricationTeamAssignment(project, {
+      leadId: toLeadId,
+      assistantIds: [],
+      previousLeadId: fromLeadId,
+      previousAssistantIds,
+      automatic: { ...reason, leadName },
+      movedFromLeadId: fromLeadId,
+      locks,
+    });
+    // The automatic path tells the new lead, the engineers and the customer; the people taken off hear it here.
+    await notifyUsers(
+      [fromLeadId, ...previousAssistantIds.filter((id) => id !== toLeadId)],
+      NotificationCategory.FABRICATION,
+      'Fabrication Assignment Changed',
+      `${project.projectNumber ? `${project.projectNumber} ` : ''}"${project.title}" was moved automatically to ${leadName}, who became free first, so it can start sooner. It is no longer your next project.`,
+      `/projects/${project._id}`,
+    );
+    return saved;
   });
 }
 
@@ -2867,9 +2955,14 @@ export async function listFabricationStaffWorkload() {
     if (member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable') return 3;
     return member.teamStatus === 'free' ? 0 : member.teamStatus === 'finishing' ? 1 : 2;
   };
-  const earliest = (member: typeof members[number]) => Math.min(...member.activeProjects
-    .filter((project) => project.roles.some((role) => role !== 'delivery_crew'))
-    .map((project) => deadlineTime(project.estimatedCompletionDate)));
+  const teamDeadlines = (member: typeof members[number], workshopOnly: boolean) => member.activeProjects
+    .filter((project) => project.roles.some((role) => role !== 'delivery_crew') && (!workshopOnly || !project.nearCompletion))
+    .map((project) => deadlineTime(project.estimatedCompletionDate));
+  // Busy (2026-12-02, nearest deadline): when they are free of the workshop, i.e. the deadline of the
+  // project still holding them, not an earlier one that already reached Quality Check.
+  const earliest = (member: typeof members[number]) => (group(member) === 2
+    ? Math.max(...teamDeadlines(member, true))
+    : Math.min(...teamDeadlines(member, false)));
   return members
     .map((member, index) => ({ member, index }))
     .sort((a, b) => {

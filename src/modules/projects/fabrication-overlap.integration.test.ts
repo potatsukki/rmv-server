@@ -154,9 +154,11 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     expectOnlyRuleRefusals(results);
     await autoAssignWaitingFabricationProjects('sweep');
 
-    const leads = [await leadOf(p1.id), await leadOf(p2.id)];
-    expect(leads.filter((lead) => lead === ana)).toHaveLength(1);
-    expect(leads.filter((lead) => lead === null)).toHaveLength(1);
+    // Ana starts one; the other is reserved for her as her next project (nearest deadline, 2026-12-02).
+    expect([await leadOf(p1.id), await leadOf(p2.id)]).toEqual([ana, ana]);
+    const statuses = [(await Project.findById(p1.id))?.status, (await Project.findById(p2.id))?.status];
+    expect(statuses.filter((status) => status === ProjectStatus.FABRICATION)).toHaveLength(1);
+    expect(statuses.filter((status) => status === ProjectStatus.PAYMENT_PENDING)).toHaveLength(1);
     await expectNoOverlap('two payments, one fabricator');
   });
 
@@ -175,9 +177,10 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     expectOnlyRuleRefusals(results);
     await autoAssignWaitingFabricationProjects('sweep');
 
-    // Ana took exactly one of the two waiting projects; the other keeps waiting.
-    const leads = [await leadOf(p2.id), await leadOf(p3.id)];
-    expect(leads.filter((lead) => lead === ana)).toHaveLength(1);
+    // Ana started exactly one of the two waiting projects; the other is reserved for her next.
+    expect([await leadOf(p2.id), await leadOf(p3.id)]).toEqual([ana, ana]);
+    const statuses = [(await Project.findById(p2.id))?.status, (await Project.findById(p3.id))?.status];
+    expect(statuses.filter((status) => status === ProjectStatus.FABRICATION)).toHaveLength(1);
     await expectNoOverlap('payment + QC + sweep');
   });
 
@@ -243,8 +246,10 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
       ]);
       expectOnlyRuleRefusals(results);
       const qcDeleted = !(await FabricationUpdate.exists({ _id: qc }));
-      const p2TookAna = (await leadOf(p2.id)) === ana;
-      // Either the delete went first (Ana stays on PRJ-1) or the assignment did (the delete is refused).
+      const p2Started = await Project.findById(p2.id).lean();
+      const p2TookAna = String(p2Started?.fabricationLeadId) === ana && p2Started?.status === ProjectStatus.FABRICATION;
+      // Either the delete went first (Ana stays on PRJ-1; PRJ-2 may only be reserved for her) or the
+      // start did (the delete is refused).
       expect({ run, qcDeleted, p2TookAna, oneWinner: qcDeleted !== p2TookAna }).toMatchObject({ run, oneWinner: true });
       await expectNoOverlap(`delete + auto, run ${run}`);
     }
@@ -260,25 +265,34 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     const p4 = await waiting('PRJ-2026-00004', true);
     const p5 = await waiting('PRJ-2026-00005', true);
 
-    // Ben's project is at Ready for Delivery (past Quality Check): he takes the earliest waiting one.
-    await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(1);
+    const statusOf = async (id: string) => (await Project.findById(id))?.status;
+    // Ben's project is at Ready for Delivery (past Quality Check): he starts the earliest waiting one.
+    // Nobody else is free, so PRJ-4 and PRJ-5 are reserved for the busy ones, nearest deadline first:
+    // Ben (PRJ-3 now has a target date from its 5 working days), then Ana (no date set). Cy is on leave.
+    await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(3);
     expect(await leadOf(p3.id)).toBe(ben);
-    await expectNoOverlap('nearest completion');
+    expect(await statusOf(p3.id)).toBe(ProjectStatus.FABRICATION);
+    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
+    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ana, ProjectStatus.PAYMENT_PENDING]);
+    await expectNoOverlap('nearest completion + reservations');
 
-    // Cancelled: Ana is free again and the next waiting project gets her on the next sweep.
+    // Cancelled: Ana is free again and her reserved PRJ-5 starts on the next sweep. PRJ-4 stays
+    // with Ben: a reservation moves only to someone free who has no next project, and Ana just
+    // started hers.
     await transitionProject(p1, { status: ProjectStatus.CANCELLED, cancelReason: 'Customer backed out' }, adminId);
     await autoAssignWaitingFabricationProjects('sweep');
-    expect(await leadOf(p4.id)).toBe(ana);
+    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ana, ProjectStatus.FABRICATION]);
+    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
 
-    // Done: Ben's old project completes, but he is busy with PRJ-3 and Cy is on leave: PRJ-5 waits.
+    // Done: Ben's old project completes, but he is busy with PRJ-3: PRJ-4 keeps waiting for him.
     await createFabricationUpdate({ projectId: p2, status: FabricationStatus.DONE, notes: 'Delivered' }, ben, [Role.FABRICATION_STAFF]);
     expect((await Project.findById(p2))?.status).toBe(ProjectStatus.COMPLETED);
-    expect(await leadOf(p5.id)).toBeNull();
+    expect(await statusOf(p4.id)).toBe(ProjectStatus.PAYMENT_PENDING);
 
-    // Re-teamed: the engineer gives PRJ-3 to Cy (on leave is allowed by hand); Ben takes PRJ-5.
+    // Re-teamed: the engineer gives PRJ-3 to Cy (on leave is allowed by hand); Ben starts PRJ-4.
     await assignFabricationStaff(p3.id, { fabricationLeadId: cy, fabricationAssistantIds: [], expectedLeadId: ben, expectedAssistantIds: [] }, engineerId);
     await autoAssignWaitingFabricationProjects('sweep');
-    expect(await leadOf(p5.id)).toBe(ben);
+    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.FABRICATION]);
 
     // Nothing runs twice.
     await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(0);
@@ -316,7 +330,11 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     // admin's "assign a waiting project" op saves a team as admin, so automatic + admin
     // assignments of one project must be at most one (a no-op save writes no audit).
     const assignedTwice = async () => (await AuditLog.aggregate<{ _id: unknown }>([
-      { $match: { action: AuditAction.FABRICATION_ASSIGNED, $or: [{ 'details.automatic': true }, { actorId: new mongoose.Types.ObjectId(adminId) }] } },
+      { $match: {
+        action: AuditAction.FABRICATION_ASSIGNED,
+        'details.change': { $ne: 'auto_reservation_moved' },
+        $or: [{ 'details.automatic': true }, { actorId: new mongoose.Types.ObjectId(adminId) }],
+      } },
       { $group: { _id: '$targetId', count: { $sum: 1 } } },
       { $match: { count: { $gt: 1 } } },
     ])).map((row) => String(row._id));
