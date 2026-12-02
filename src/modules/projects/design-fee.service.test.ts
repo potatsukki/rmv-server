@@ -186,6 +186,33 @@ describe('design fee credit', () => {
 });
 
 describe('project fee summary', () => {
+  it('shows the latest approved costing design fee per item without charging it again', async () => {
+    mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', totalCost: 7000 });
+    mocks.planFind.mockResolvedValueOnce([]);
+    mocks.blueprintFindRevised.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      { projectItemId: 'i1', version: 1, quotation: { lineItems: [{ label: 'Design Fee (Layout & Blueprint)', amount: 900 }] } },
+      { projectItemId: 'i1', version: 2, quotation: { lineItems: [
+        { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, amount: 1000 },
+        { label: 'Stainless railing', amount: 4000 },
+      ] } },
+      { projectItemId: 'i2', version: 1, quotation: { lineItems: [{ label: 'Gate', amount: 2000 }] } },
+    ]);
+    const summary = await getProjectFeeSummary('project-1');
+    expect(summary).toMatchObject({
+      costingDesignFee: { amount: 1000 }, projectCost: 7000, designFeeCredit: 0,
+      designFee: { amount: 0, status: 'not_required' },
+      totalAmountDue: 7000, remainingBalance: 7000,
+    });
+  });
+
+  it('does not replace a historical paid design fee or invent a costing fee for old quotations', async () => {
+    mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', totalCost: 5000, designFee: { amount: 750, status: 'verified' } });
+    mocks.planFind.mockResolvedValueOnce([]);
+    mocks.blueprintFindRevised.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+    const summary = await getProjectFeeSummary('project-1');
+    expect(summary).toMatchObject({ costingDesignFee: null, designFee: { amount: 750 }, designFeeCredit: 750, totalAmountDue: 5000 });
+  });
+
   it('ignores an obsolete pending fee and charges a quotation containing design work only once', async () => {
     mocks.projectFindById.mockResolvedValueOnce({ _id: 'project-1', totalCost: 51000, designFee: { amount: 1000, status: 'pending' } });
     mocks.planFind.mockResolvedValueOnce([]);

@@ -29,6 +29,20 @@ beforeEach(() => {
 });
 
 describe('third-party delivery fee on the quotation', () => {
+  it('preserves engineer quantities and multiplies per-unit prices once with a single design fee', () => {
+    const quotation = buildQuotationFromDraft({
+      lineItems: [
+        { label: 'Tubes', quantity: 3, materials: '1200', labor: '' },
+        { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: '1000', labor: '' },
+      ],
+    }, DeliveryType.ON_SITE_INSTALLATION, null)!;
+    expect(quotation).toMatchObject({ total: 4600, materials: 4600, lineItems: [
+      { label: 'Tubes', quantity: 3, materials: 1200, amount: 3600 },
+      { label: 'Design Fee (Layout & Blueprint)', quantity: 1, amount: 1000 },
+    ] });
+    expect(quotation.paymentMilestones?.reduce((sum, row) => sum + (row.amount ?? 0), 0)).toBe(4600);
+  });
+
   it('includes design work as an ordinary quotation row exactly once, with delivery and milestone totals reconciled', () => {
     const result = buildQuotationFromDraft({
       ...draftQuotation(),

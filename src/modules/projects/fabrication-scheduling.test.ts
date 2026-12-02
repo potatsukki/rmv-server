@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   projectFind: vi.fn(), userFind: vi.fn(), holidayFindOne: vi.fn(), updateAggregate: vi.fn(), itemFind: vi.fn(),
 }));
 const lean = (rows: unknown) => ({ select: () => ({ lean: async () => rows }) });
+vi.mock('../config/config.service.js', () => ({ getFabricatorNearDeadlineDays: async () => 3 }));
 
 vi.mock('../../models/index.js', () => ({
   Project: { find: (filter: unknown) => lean(mocks.projectFind(filter)) },
@@ -15,7 +16,7 @@ vi.mock('../../models/index.js', () => ({
 
 import {
   assertDeliveryCrewFree, assertDeliveryDateAllowed, assertFabricatorsFree, fabricationTrackProgress, manilaToday,
-  stageIsNearCompletion,
+  stageIsNearCompletion, isDeliveryDateUnlocked,
 } from './fabrication-scheduling.js';
 import { ErrorCode } from '../../utils/appError.js';
 import { DeliveryType, FabricationStatus, ProjectStatus } from '../../utils/constants.js';
@@ -43,7 +44,7 @@ describe('one project in the workshop per fabricator', () => {
     mocks.updateAggregate.mockReturnValue([latest('p-51', FabricationStatus.FINISHING)]);
     await expect(assertFabricatorsFree('project-1', ['lance', 'mark'])).rejects.toMatchObject({
       code: ErrorCode.FABRICATOR_ALREADY_ASSIGNED,
-      message: 'Lance Zelot is still on PRJ-2026-00051 (Lead); Mark Perkz is still on PRJ-2026-00073 (Assistant). A fabricator can take a new project once their current one reaches Quality Check.',
+      message: expect.stringContaining("A fabricator can take a new project once the current project's deadline enters the configured window or it reaches Quality Check."),
     });
     // Only other active projects, and only lead / assistant roles.
     const filter = mocks.projectFind.mock.calls[0]![0];
@@ -68,6 +69,37 @@ describe('one project in the workshop per fabricator', () => {
 });
 
 describe('near completion (Quality Check or later)', () => {
+  it('uses the configured Manila calendar-day boundary, including overdue and undated projects', async () => {
+    const projects = [
+      { _id: 'three', estimatedCompletionDate: '2026-11-21T15:59:59Z' },
+      { _id: 'four', estimatedCompletionDate: '2026-11-21T16:00:00Z' },
+      { _id: 'past', estimatedCompletionDate: '2026-11-17T00:00:00Z' },
+      { _id: 'none' },
+      { _id: 'qc', estimatedCompletionDate: '2027-01-01T00:00:00Z' },
+    ].map((project) => ({ ...project, status: ProjectStatus.FABRICATION, deliveryType: SHOP }));
+    mocks.updateAggregate.mockReturnValue([latest('qc', FabricationStatus.QUALITY_CHECK)]);
+    const progress = await fabricationTrackProgress(projects, { now: NOW, nearDeadlineDays: 3 });
+    expect(projects.map((project) => progress.get(project._id)?.nearCompletion)).toEqual([true, false, true, false, true]);
+    const before = await fabricationTrackProgress([{ _id: 'pending', status: ProjectStatus.PAYMENT_PENDING, estimatedCompletionDate: '2020-01-01' }], { now: NOW, nearDeadlineDays: 30 });
+    expect(before.get('pending')?.nearCompletion).toBe(false);
+  });
+
+  it('N=0 opens at Manila midnight on the deadline day, not 24 hours before its time', async () => {
+    const project = { _id: 'p-1', status: ProjectStatus.FABRICATION, estimatedCompletionDate: '2026-11-19T10:00:00+08:00' };
+    const before = await fabricationTrackProgress([project], { nearDeadlineDays: 0, now: new Date('2026-11-18T15:59:59Z') });
+    const at = await fabricationTrackProgress([project], { nearDeadlineDays: 0, now: new Date('2026-11-18T16:00:00Z') });
+    expect(before.get('p-1')?.nearCompletion).toBe(false);
+    expect(at.get('p-1')?.nearCompletion).toBe(true);
+  });
+
+  it('honors a changed window without unlocking delivery dates before Quality Check', async () => {
+    const project = { _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType: SHOP, estimatedCompletionDate: '2026-11-22T00:00:00+08:00' };
+    mocks.updateAggregate.mockReturnValue([latest('p-1', FabricationStatus.CUTTING)]);
+    expect((await fabricationTrackProgress([project], { now: NOW, nearDeadlineDays: 3 })).get('p-1')?.nearCompletion).toBe(false);
+    expect((await fabricationTrackProgress([project], { now: NOW, nearDeadlineDays: 4 })).get('p-1')?.nearCompletion).toBe(true);
+    expect(await isDeliveryDateUnlocked(project)).toBe(false);
+  });
+
   it('counts Quality Check and every later stage for both lifecycles', () => {
     expect([
       FabricationStatus.FABRICATION, FabricationStatus.WELDING_ASSEMBLY, FabricationStatus.FINISHING,

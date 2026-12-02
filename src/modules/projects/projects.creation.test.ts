@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fabUpdateAggregate = vi.hoisted(() => vi.fn());
 const fabUpdateFindOne = vi.hoisted(() => vi.fn());
@@ -61,7 +61,7 @@ vi.mock('../uploads/upload.service.js', () => ({
   generateDownloadUrl: vi.fn(), verifyFileExists: vi.fn(),
 }));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
-vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn() }));
+vi.mock('../config/config.service.js', () => ({ getInstallmentConfig: vi.fn(), getFabricatorNearDeadlineDays: async () => 3 }));
 vi.mock('./design-fee.service.js', () => ({
   openDesignFee: mocks.openDesignFee,
   markDesignFeeNotCharged: vi.fn(),
@@ -1739,6 +1739,7 @@ describe('confirmInstallation (customer confirmation)', () => {
 });
 
 describe('listFabricationStaffWorkload', () => {
+  afterEach(() => vi.useRealTimers());
   const leanChain = (rows: unknown[]) => ({
     select: vi.fn().mockReturnValue({ sort: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue(rows) }) }),
   });
@@ -1751,6 +1752,8 @@ describe('listFabricationStaffWorkload', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-18T02:00:00Z'));
     // Projects without items use their project-level fabrication track.
     mocks.projectItemFind.mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([]) }) });
     mocks.paymentPlanFind.mockReturnValue(plans([]));
@@ -1822,7 +1825,7 @@ describe('listFabricationStaffWorkload', () => {
     });
   });
 
-  it('lists the ones nearest completion furthest along first, even with a later target finish', async () => {
+  it('lists eligible fabricators by earliest deadline before progress or stage', async () => {
     mocks.userFind.mockReturnValue(leanChain([
       { _id: 'qc', firstName: 'Ana', lastName: 'QC' },
       { _id: 'rfd', firstName: 'Ben', lastName: 'Delivery' },
@@ -1840,7 +1843,7 @@ describe('listFabricationStaffWorkload', () => {
 
     const staff = await listFabricationStaffWorkload();
 
-    expect(staff.map((member) => [member._id, member.teamStatus])).toEqual([['rfd', 'finishing'], ['qc', 'finishing'], ['weld', 'busy']]);
+    expect(staff.map((member) => [member._id, member.teamStatus])).toEqual([['qc', 'finishing'], ['rfd', 'finishing'], ['weld', 'busy']]);
   });
 
   it('returns an empty list when there is no fabrication staff', async () => {

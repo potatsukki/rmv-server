@@ -8,7 +8,7 @@ import { processPaymentReminders } from './jobs/paymentReminders.js';
 import { processContractExpiries } from './jobs/contractExpiry.js';
 import { processAutomatedConsultationAttendance } from './modules/appointments/consultation-attendance-automation.js';
 import { processAutomaticConsultationNoShows } from './modules/appointments/appointments.service.js';
-import { autoAssignWaitingFabricationProjects } from './modules/projects/fabrication-auto-assign.js';
+import { startFabricationSchedule } from './jobs/fabricationSchedule.js';
 import { scheduleEveryMinute } from './jobs/minuteSchedule.js';
 import { seedDefaultConfigs } from './modules/config/config.service.js';
 import { backfillPublicIdentifiers } from './services/publicIdentifierBackfill.js';
@@ -99,11 +99,9 @@ async function startServer(): Promise<void> {
       }
     });
 
-    // Payments and Quality Check updates assign waiting projects right away; this catches the rest
-    // (a cancelled project, a fabricator back from leave, a team change). Idle when nothing waits.
-    stopFabricationAutoAssignJob = scheduleEveryMinute(async () => {
-      await autoAssignWaitingFabricationProjects('sweep');
-    }, 30_000);
+    // Boot + every minute: deadlines enter the configured Manila-day window without a stage update.
+    // Also catches cancelled projects, leave and team changes. Paid reservations retain priority.
+    stopFabricationAutoAssignJob = await startFabricationSchedule();
 
     // Run contract check once on startup
     processContractExpiries().catch(err =>

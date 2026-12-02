@@ -7,6 +7,7 @@ import {
   DEFAULT_DELIVERY_VEHICLE_RATES, DELIVERY_VEHICLE_RATES_KEY, deliveryVehicleRatesSchema,
 } from '../delivery/delivery-rates.js';
 import { AuditAction } from '../../utils/constants.js';
+import { triggerFabricationAutoAssign } from '../projects/fabrication-auto-assign-trigger.js';
 import type {
   UpdateConfigInput,
   CreateHolidayInput,
@@ -60,6 +61,13 @@ export const DEFAULT_DESIGN_FEE_AMOUNT = 1000;
 /** Fee for each customer revision request beyond the free revisions. */
 export const DEFAULT_REVISION_FEE_AMOUNT = 1000;
 export const DEFAULT_FREE_REVISION_LIMIT = 3;
+export const DEFAULT_FABRICATOR_NEAR_DEADLINE_DAYS = 3;
+
+export async function getFabricatorNearDeadlineDays() {
+  const value = await getConfigValue('fabricator_near_deadline_days', DEFAULT_FABRICATOR_NEAR_DEADLINE_DAYS);
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 30
+    ? value : DEFAULT_FABRICATOR_NEAR_DEADLINE_DAYS;
+}
 /** How a paid outside-NCR ocular fee is treated when the project continues. */
 export const OCULAR_FEE_ON_PROCEED_OPTIONS = ['separate', 'credit'] as const;
 export type OcularFeeOnProceed = typeof OCULAR_FEE_ON_PROCEED_OPTIONS[number];
@@ -189,6 +197,11 @@ export async function upsertConfig(
     if (!Number.isInteger(limit) || limit < 0) throw AppError.badRequest('Free revisions must be a whole number of 0 or more');
     input.value = limit;
   }
+  if (key === 'fabricator_near_deadline_days') {
+    if (typeof input.value !== 'number' || !Number.isInteger(input.value) || input.value < 0 || input.value > 30) {
+      throw AppError.badRequest('Fabricator deadline window must be a whole number from 0 to 30 days');
+    }
+  }
   const hasPrevious = !!existing;
   const changed = !existing || !valuesEqual(existing.value, input.value) || existing.description !== input.description;
 
@@ -233,6 +246,7 @@ export async function upsertConfig(
     userAgent: ua,
   });
 
+  if (key === 'fabricator_near_deadline_days' && changed) await triggerFabricationAutoAssign('deadline_window_changed');
   return config;
 }
 
@@ -689,6 +703,10 @@ export async function seedDefaultConfigs(): Promise<void> {
     design_fee_amount: {
       value: DEFAULT_DESIGN_FEE_AMOUNT,
       description: 'Suggested design (layout and blueprint) line-item amount in engineer costing; collected through the project payment plan',
+    },
+    fabricator_near_deadline_days: {
+      value: DEFAULT_FABRICATOR_NEAR_DEADLINE_DAYS,
+      description: 'Manila calendar days before a project deadline when its fabricators may take the next project; Quality Check also qualifies',
     },
     revision_fee_amount: {
       value: DEFAULT_REVISION_FEE_AMOUNT,

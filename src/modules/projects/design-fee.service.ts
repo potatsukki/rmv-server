@@ -559,7 +559,7 @@ export async function getProjectFeeSummary(projectId: string) {
       .select('version revisionFee')
       .lean(),
     Blueprint.find({ projectId: project._id, status: 'approved' })
-      .select('projectItemId version quotation.deliveryFee')
+      .select('projectItemId version quotation.deliveryFee quotation.lineItems')
       .lean(),
   ]);
 
@@ -579,6 +579,15 @@ export async function getProjectFeeSummary(projectId: string) {
       amount: roundMoney(deliveryFees.reduce((sum, fee) => sum + Number(fee.amount), 0)),
       label: deliveryFees.length === 1 ? describeDeliveryFee(deliveryFees[0]) : THIRD_PARTY_DELIVERY_LABEL,
     }
+    : null;
+
+  // Informational only: these saved quotation rows are already included in projectCost.
+  const designFeeRows = [...latestApprovedByItem.values()]
+    .flatMap((bp) => bp.quotation?.lineItems ?? [])
+    .filter((row: { label?: string; amount?: number }) => /^design\s+fee\b/i.test(row.label?.trim() ?? '')
+      && Number.isFinite(row.amount) && Number(row.amount) >= 0);
+  const costingDesignFee = designFeeRows.length
+    ? { amount: roundMoney(designFeeRows.reduce((sum: number, row: { amount: number }) => sum + row.amount, 0)) }
     : null;
 
   // Project cost = quotation total before credits and before the installment surcharge.
@@ -638,6 +647,7 @@ export async function getProjectFeeSummary(projectId: string) {
     projectId: project._id.toString(),
     projectCost,
     deliveryFee,
+    costingDesignFee,
     installmentSurcharge,
     designFee: {
       amount: designStatus === 'not_required' ? 0 : roundMoney(project.designFee?.amount || designFeeAmount),
