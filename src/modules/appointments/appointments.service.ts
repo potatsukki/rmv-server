@@ -42,7 +42,8 @@ import {
 } from '../users/availability-session.service.js';
 import { synchronizeConsultationAttendanceByTime } from './consultation-attendance-automation.js';
 import { acquireCustomerScheduleLock, acquireSalesDayLock, withSalesDayLocks, type SalesDayLocks } from './sales-day-lock.js';
-import { assertCustomerScheduleFree, getCustomerBookedSlots, type CustomerSlotBooking } from './customer-schedule-conflict.js';
+import { assertCustomerScheduleFree, getCustomerBookedSlots, CUSTOMER_TIME_FREEING_STATUSES, type CustomerSlotBooking } from './customer-schedule-conflict.js';
+import { slotsOverlap } from '../scheduling/travel-time.js';
 import type {
   RequestAppointmentInput,
   AgentCreateAppointmentInput,
@@ -643,6 +644,13 @@ async function getSlotAvailability(
   /** Ocular only: the site's route. Without one the ocular visit needs a staff member's whole day. */
   route?: OcularRoute,
 ) {
+  const snapshot = await loadSlotAvailability([dateStr], appointmentId, onlySalesStaffId);
+  return slotCapacity(snapshot, dateStr, slotCode, type, onlySalesStaffId, route);
+}
+
+/** Request-local snapshot: read each collection once, rather than once per slot/day. */
+async function loadSlotAvailability(dates: string[], appointmentId?: string, onlySalesStaffId?: string) {
+  const dateFilter = dates.length === 1 ? dates[0] : { $in: dates };
   // Sales staff are available by default unless an admin marked them Unavailable or On Leave.
   const salesStaff = await User.find({
     roles: Role.SALES_STAFF,
@@ -670,15 +678,41 @@ async function getSlotAvailability(
   const salesStaffIds = salesStaff
     .filter(isSlotCountEligible)
     .map((staff) => staff._id.toString());
-  if (salesStaffIds.length === 0) return { available: false, remaining: 0 };
+  const [unavailable, appointments] = await Promise.all([
+    salesStaffIds.length ? SalesAvailability.find({
+      salesStaffId: { $in: salesStaffIds },
+      unavailableDates: dateFilter,
+    }).select('salesStaffId unavailableDates').lean() : [],
+    salesStaffIds.length ? Appointment.find({
+      date: dateFilter,
+      status: { $nin: SALES_SLOT_FREEING_STATUSES },
+      ...(appointmentId ? { _id: { $ne: appointmentId } } : {}),
+    }).select('salesStaffId customerId date status slotCode type travelDurationMinutes distanceKm').lean() : [],
+  ]);
+  const appointmentsByDate = new Map<string, typeof appointments>();
+  for (const appointment of appointments) {
+    // Single-day queries already constrain the date; monthly rows use their stored date.
+    const day = dates.length === 1 ? dates[0]! : appointment.date;
+    const entries = appointmentsByDate.get(day) ?? [];
+    entries.push(appointment);
+    appointmentsByDate.set(day, entries);
+  }
+  return { salesStaffIds, unavailable, appointmentsByDate };
+}
 
-  const unavailable = await SalesAvailability.find({
-    salesStaffId: { $in: salesStaffIds },
-    unavailableDates: dateStr,
-  }).select('salesStaffId').lean();
-  const unavailableIds = new Set(unavailable.map((entry) => entry.salesStaffId.toString()));
-  const eligibleIds = new Set(salesStaffIds.filter((id) => !unavailableIds.has(id)));
-  if (eligibleIds.size === 0) return { available: false, remaining: 0 };
+function slotCapacity(
+  snapshot: Awaited<ReturnType<typeof loadSlotAvailability>>,
+  dateStr: string,
+  slotCode: string,
+  type: string,
+  onlySalesStaffId?: string,
+  route?: OcularRoute,
+) {
+  const unavailableIds = new Set(snapshot.unavailable
+    .filter((entry) => entry.unavailableDates?.includes(dateStr))
+    .map((entry) => String(entry.salesStaffId)));
+  const eligibleIds = new Set(snapshot.salesStaffIds.filter((id) => !unavailableIds.has(id)));
+  if (eligibleIds.size === 0) return { available: false, remaining: 0, salesStaffIds: [] as string[] };
 
   // A sales staff member is taken when one of their appointments on this date clashes with the
   // new one (appointmentsConflict): their busy times overlap. An ocular visit keeps its staff away
@@ -686,15 +720,7 @@ async function getSlotAvailability(
   // site), or the whole day when it has no route yet. Cancelled, no-show and finished consultations
   // free their time; a finished ocular visit keeps it until the trip back ends (holdsStaffTime).
   // Unassigned requests that clash will need staff of their own, so they use some up too.
-  const appointmentFilter: Record<string, unknown> = {
-    date: dateStr,
-    status: { $nin: SALES_SLOT_FREEING_STATUSES },
-  };
-  if (appointmentId) appointmentFilter._id = { $ne: appointmentId };
-
-  const sameDayAppointments = (await Appointment.find(appointmentFilter)
-    .select('salesStaffId date status slotCode type travelDurationMinutes distanceKm')
-    .lean())
+  const sameDayAppointments = (snapshot.appointmentsByDate.get(dateStr) ?? [])
     .filter((appointment) => holdsStaffTime(appointment));
   const incoming = { type, slotCode, ...route };
   const scheduledAppointments = sameDayAppointments
@@ -940,31 +966,34 @@ export async function getAvailableSlots(
   // A sales staff member is free in every slot whose busy time doesn't overlap one of their
   // appointments (an ocular visit keeps them away from leaving the shop until back). Also check
   // admin/agent blocked slots. With salesStaffId, only that staff member counts.
-  const slots = await Promise.all(
-    SLOT_CODES.map(async (slotCode) => {
-      const time = formatSlotTime(slotCode);
-      const customerBooking = customerBookedSlots.get(slotCode);
-      if (customerBooking) {
-        // The signed-in customer's own appointment (customer_booking flow), or the project
-        // customer's for staff scheduling that project's ocular visit.
-        return { slotCode, time, available: false, remaining: 0, blocked: false, customerBooked: true, customerBooking };
-      }
-      if (elapsedThrough && slotCode <= elapsedThrough) {
-        return { slotCode, time, available: false, remaining: 0, blocked: false };
-      }
-      const blocked = await BlockedSlot.exists({ date, slotCode, type });
-      const capacity = blocked
-        ? { available: false, remaining: 0 }
-        : await getSlotAvailability(date, slotCode, type, undefined, salesStaffId, route);
-      return {
-        slotCode,
-        time,
-        available: capacity.available && !blocked,
-        remaining: capacity.remaining,
-        blocked: !!blocked,
-      };
-    }),
-  );
+  const [snapshot, blockedSlots] = await Promise.all([
+    loadSlotAvailability([date], undefined, salesStaffId),
+    BlockedSlot.find({ date, type }).select('slotCode').lean(),
+  ]);
+  const blockedCodes = new Set(blockedSlots.map((slot) => slot.slotCode));
+  const slots = SLOT_CODES.map((slotCode) => {
+    const time = formatSlotTime(slotCode);
+    const customerBooking = customerBookedSlots.get(slotCode);
+    if (customerBooking) {
+      // The signed-in customer's own appointment (customer_booking flow), or the project
+      // customer's for staff scheduling that project's ocular visit.
+      return { slotCode, time, available: false, remaining: 0, blocked: false, customerBooked: true, customerBooking };
+    }
+    if (elapsedThrough && slotCode <= elapsedThrough) {
+      return { slotCode, time, available: false, remaining: 0, blocked: false };
+    }
+    const blocked = blockedCodes.has(slotCode);
+    const capacity = blocked
+      ? { available: false, remaining: 0 }
+      : slotCapacity(snapshot, date, slotCode, type, salesStaffId, route);
+    return {
+      slotCode,
+      time,
+      available: capacity.available && !blocked,
+      remaining: capacity.remaining,
+      blocked,
+    };
+  });
 
   // The availability reads can cross a slot start or the cutoff.
   const latestTime = customerBooking ? assertCustomerBookingWindow(date) : undefined;
@@ -985,29 +1014,40 @@ export type AvailableDayStatus = 'closed' | 'full' | 'partial' | 'open';
  * left but others taken, e.g. by another appointment or ocular), or open.
  */
 export async function getAvailableDays(query: AvailableDaysQuery, staffActor: { id: string; roles: Role[] }) {
-  const { month, ...slotQuery } = query;
+  const { month, type, salesStaffId } = query;
   const [year = 0, monthNumber = 1] = month.split('-').map(Number);
   const daysInMonth = new Date(year, monthNumber, 0).getDate();
   const dates = Array.from({ length: daysInMonth }, (_, index) => `${month}-${String(index + 1).padStart(2, '0')}`);
 
-  const summarize = async (date: string) => {
-    try {
-      await assertDateAvailable(date);
-    } catch (error) {
-      if (error instanceof AppError) return { date, status: 'closed' as AvailableDayStatus, available: 0, total: SLOT_CODES.length };
-      throw error;
-    }
-    const { slots } = await getAvailableSlots({ ...slotQuery, date }, undefined, staffActor);
-    const available = slots.filter((slot) => slot.available).length;
-    const status: AvailableDayStatus = available === 0 ? 'full' : available < slots.length ? 'partial' : 'open';
-    return { date, status, available, total: slots.length };
-  };
-
-  // A few days at a time: each day runs the per-slot availability queries.
-  const days: Awaited<ReturnType<typeof summarize>>[] = [];
-  for (let start = 0; start < dates.length; start += 5) {
-    days.push(...await Promise.all(dates.slice(start, start + 5).map(summarize)));
-  }
+  const minDate = format(addDays(toZonedTime(new Date(), TZ), MIN_BOOKING_LEAD_DAYS), 'yyyy-MM-dd');
+  const bookableDates = dates.filter((date) => date >= minDate);
+  const closedDay = (date: string) => ({ date, status: 'closed' as AvailableDayStatus, available: 0, total: SLOT_CODES.length });
+  if (!bookableDates.length) return { month, days: dates.map(closedDay) };
+  const [snapshot, holidays, blockedSlots, customerId] = await Promise.all([
+    loadSlotAvailability(bookableDates, undefined, salesStaffId),
+    Holiday.find({ date: { $in: bookableDates } }).select('date').lean(),
+    BlockedSlot.find({ date: { $in: bookableDates }, type }).select('date slotCode').lean(),
+    type === AppointmentType.OCULAR && query.projectId
+      ? ocularProjectCustomerId(query.projectId, staffActor)
+      : undefined,
+  ]);
+  const holidayDates = new Set(holidays.map((holiday) => holiday.date));
+  const blockedKeys = new Set(blockedSlots.map((slot) => `${slot.date}|${slot.slotCode}`));
+  const route = type === AppointmentType.OCULAR ? ocularRouteFromQuery(query.travelMinutes, query.distanceKm) : undefined;
+  const days = dates.map((date) => {
+    if (date < minDate || holidayDates.has(date)) return closedDay(date);
+    const customerAppointments = customerId
+      ? (snapshot.appointmentsByDate.get(date) ?? []).filter((appointment) =>
+        String(appointment.customerId) === customerId && !CUSTOMER_TIME_FREEING_STATUSES.includes(appointment.status))
+      : [];
+    const available = SLOT_CODES.filter((slotCode) =>
+      !blockedKeys.has(`${date}|${slotCode}`)
+      && !customerAppointments.some((appointment) => slotsOverlap(appointment.slotCode, slotCode))
+      && slotCapacity(snapshot, date, slotCode, type, salesStaffId, route).available,
+    ).length;
+    const status: AvailableDayStatus = available === 0 ? 'full' : available < SLOT_CODES.length ? 'partial' : 'open';
+    return { date, status, available, total: SLOT_CODES.length };
+  });
   return { month, days };
 }
 

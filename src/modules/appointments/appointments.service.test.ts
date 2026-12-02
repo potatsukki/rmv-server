@@ -12,6 +12,8 @@ const {
   mockNotifyBookingAgent,
   mockAssertTransition,
   mockHolidayFindOne,
+  mockHolidayFind,
+  mockBlockedSlotFind,
   mockBlockedSlotExists,
   mockUserFind,
   mockUserFindOne,
@@ -41,6 +43,8 @@ const {
   mockNotifyBookingAgent: vi.fn(),
   mockAssertTransition: vi.fn(),
   mockHolidayFindOne: vi.fn(),
+  mockHolidayFind: vi.fn(() => ({ select: () => ({ lean: async () => [] }) })),
+  mockBlockedSlotFind: vi.fn(() => ({ select: () => ({ lean: async () => [] }) })),
   mockBlockedSlotExists: vi.fn(),
   mockUserFind: vi.fn(),
   mockUserFindOne: vi.fn(),
@@ -80,6 +84,7 @@ vi.mock('../../models/index.js', () => ({
   },
   Holiday: {
     findOne: mockHolidayFindOne,
+    find: mockHolidayFind,
   },
   SalesAvailability: {
     find: mockSalesAvailabilityFind,
@@ -87,6 +92,7 @@ vi.mock('../../models/index.js', () => ({
   Config: {},
   BlockedSlot: {
     exists: mockBlockedSlotExists,
+    find: mockBlockedSlotFind,
   },
   VisitReport: { updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }) },
   VisitReportStatus: {},
@@ -102,7 +108,8 @@ vi.mock('../../utils/stateMachine.js', () => ({
   },
 }));
 
-vi.mock('./customer-schedule-conflict.js', () => ({
+vi.mock('./customer-schedule-conflict.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./customer-schedule-conflict.js')>(),
   assertCustomerScheduleFree: mockAssertCustomerScheduleFree,
   getCustomerBookedSlots: mockGetCustomerBookedSlots,
 }));
@@ -686,6 +693,8 @@ describe('sales staff availability per time slot', () => {
     ]));
     mockAvailabilitySessionFind.mockReturnValue({ sort: vi.fn().mockResolvedValue([]) });
     mockSalesAvailabilityFind.mockImplementation(() => selectLeanResult([]));
+    mockHolidayFind.mockImplementation(() => selectLeanResult([]));
+    mockBlockedSlotFind.mockImplementation(() => selectLeanResult([]));
   }
 
   const slotByCode = (slots: Array<{ slotCode: string; available: boolean; remaining: number }>, code: string) =>
@@ -765,11 +774,10 @@ describe('sales staff availability per time slot', () => {
   it('summarises a month for the staff date picker: closed, full, partial and open days', async () => {
     twoAvailableStaff();
     vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
-    mockHolidayFindOne.mockImplementation(async (filter: { date: string }) => (filter.date === '2026-12-25' ? { name: 'Christmas' } : null));
-    mockBlockedSlotExists.mockImplementation(async (filter: { date: string }) => filter.date === '2026-12-12');
-    mockAppointmentFind.mockImplementation((filter: { date: string }) => selectLeanResult(filter.date === '2026-12-10'
-      ? ['sales-a', 'sales-b'].map((salesStaffId) => ({ salesStaffId, date: '2026-12-10', slotCode: '10:00', type: AppointmentType.OFFICE, status: AppointmentStatus.CONFIRMED }))
-      : []));
+    mockHolidayFind.mockImplementation(() => selectLeanResult([{ date: '2026-12-25' }]));
+    mockBlockedSlotFind.mockImplementation(() => selectLeanResult(['09:00', '10:00', '11:00', '13:00', '14:00', '15:00', '16:00'].map((slotCode) => ({ date: '2026-12-12', slotCode }))));
+    mockAppointmentFind.mockImplementation(() => selectLeanResult(
+      ['sales-a', 'sales-b'].map((salesStaffId) => ({ salesStaffId, date: '2026-12-10', slotCode: '10:00', type: AppointmentType.OFFICE, status: AppointmentStatus.CONFIRMED }))));
 
     const { days } = await getAvailableDays({ month: '2026-12', type: AppointmentType.OFFICE }, { id: 'sales-a', roles: [Role.SALES_STAFF] });
     const day = (date: string) => days.find((entry) => entry.date === date);
@@ -780,6 +788,48 @@ describe('sales staff availability per time slot', () => {
     expect(day('2026-12-12')).toMatchObject({ status: 'full', available: 0 });
     expect(day('2026-12-10')).toMatchObject({ status: 'partial', available: 6, total: 7 });
     expect(day('2026-12-11')).toMatchObject({ status: 'open', available: 7 });
+  });
+
+  it('reads staff and schedules once for a day, rather than once for each of seven slots', async () => {
+    twoAvailableStaff();
+    mockAppointmentFind.mockImplementation(() => selectLeanResult([]));
+    const result = await getAvailableSlots({ date: '2026-12-05', type: AppointmentType.OCULAR, salesStaffId: 'sales-a', travelMinutes: 30, distanceKm: 3 });
+    expect(result.slots.filter((slot) => slot.available).map((slot) => slot.slotCode))
+      .toEqual(['09:00', '10:00', '11:00', '13:00', '14:00', '15:00', '16:00']);
+    expect(mockUserFind).toHaveBeenCalledTimes(1);
+    expect(mockAvailabilitySessionFind).toHaveBeenCalledTimes(1);
+    expect(mockAppointmentFind).toHaveBeenCalledTimes(1);
+    expect(mockSalesAvailabilityFind).toHaveBeenCalledTimes(1);
+    expect(mockBlockedSlotFind).toHaveBeenCalledTimes(1);
+  });
+
+  it('batches a month while matching the daily ocular result and keeping customer, blocked and leave days', async () => {
+    twoAvailableStaff();
+    vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    mockUserFind.mockImplementation(() => selectLeanResult([
+      { _id: 'sales-a', roles: [Role.SALES_STAFF], availabilityStatus: StaffAvailabilityStatus.AVAILABLE },
+    ]));
+    mockProjectFindOne.mockImplementation(() => ({ select: () => ({ lean: async () => ({ customerId: 'customer-9', salesStaffId: 'sales-a' }) }) }));
+    mockHolidayFind.mockImplementation(() => selectLeanResult([{ date: '2026-12-25' }]));
+    mockBlockedSlotFind.mockImplementation(() => selectLeanResult([{ date: '2026-12-12', slotCode: '16:00' }]));
+    mockSalesAvailabilityFind.mockImplementation(() => selectLeanResult([{ salesStaffId: 'sales-a', unavailableDates: ['2026-12-15'] }]));
+    const appointments = [
+      { salesStaffId: 'sales-a', customerId: 'another', date: '2026-12-05', slotCode: '13:00', type: AppointmentType.OFFICE, status: AppointmentStatus.CONFIRMED },
+      { salesStaffId: 'sales-b', customerId: 'customer-9', date: '2026-12-10', slotCode: '10:00', type: AppointmentType.OFFICE, status: AppointmentStatus.CONFIRMED },
+    ];
+    mockAppointmentFind.mockImplementation((filter: { date: unknown }) => selectLeanResult(typeof filter.date === 'string' ? appointments.filter((a) => a.date === filter.date) : appointments));
+    const query = { type: AppointmentType.OCULAR, salesStaffId: 'sales-a', projectId: 'a'.repeat(24), travelMinutes: 45, distanceKm: 18 };
+    const actor = { id: 'sales-a', roles: [Role.SALES_STAFF] };
+    const { days } = await getAvailableDays({ ...query, month: '2026-12' }, actor);
+    expect(days.find((d) => d.date === '2026-12-05')).toMatchObject({ status: 'partial', available: 1 });
+    expect(days.find((d) => d.date === '2026-12-10')).toMatchObject({ status: 'partial', available: 6 });
+    expect(days.find((d) => d.date === '2026-12-12')).toMatchObject({ status: 'partial', available: 6 });
+    expect(days.find((d) => d.date === '2026-12-15')).toMatchObject({ status: 'full', available: 0 });
+    expect(days.find((d) => d.date === '2026-12-25')?.status).toBe('closed');
+    for (const mock of [mockUserFind, mockAvailabilitySessionFind, mockAppointmentFind, mockSalesAvailabilityFind, mockBlockedSlotFind, mockHolidayFind, mockProjectFindOne]) expect(mock).toHaveBeenCalledTimes(1);
+    expect(mockGetCustomerBookedSlots).not.toHaveBeenCalled();
+    const daily = await getAvailableSlots({ ...query, date: '2026-12-05' }, undefined, actor);
+    expect(daily.slots.filter((slot) => slot.available).map((slot) => slot.slotCode)).toEqual(['09:00']);
   });
 
   it('retains advance booking for shared slots outside customer office self-booking', async () => {
