@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import * as appointmentsService from './appointments.service.js';
-import type { AvailableSlotsQuery } from './appointments.validation.js';
+import type { AvailableDaysQuery, AvailableSlotsQuery } from './appointments.validation.js';
 import { AppointmentStatus, Role } from '../../utils/constants.js';
 import { updateAppointmentSalesNotes } from '../../services/sales-notes.service.js';
 
@@ -66,8 +66,22 @@ export const getAvailableSlots = asyncHandler(async (req: Request, res: Response
   if (!roles.includes(Role.CUSTOMER)) delete query.flow;
   // Only staff may look up one sales staff member's own free days.
   const isStaff = roles.some((role) => role !== Role.CUSTOMER);
-  if (!isStaff || query.flow === 'customer_booking') delete query.salesStaffId;
-  const result = await appointmentsService.getAvailableSlots(query, query.flow === 'customer_booking' ? req.userId : undefined);
+  if (!isStaff || query.flow === 'customer_booking') {
+    delete query.salesStaffId;
+    delete query.projectId;
+  }
+  const result = await appointmentsService.getAvailableSlots(
+    query,
+    query.flow === 'customer_booking' ? req.userId : undefined,
+    query.projectId ? { id: req.userId!, roles } : undefined,
+  );
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, data: result });
+});
+
+export const getAvailableDays = asyncHandler(async (req: Request, res: Response) => {
+  const query = req.query as unknown as AvailableDaysQuery;
+  const result = await appointmentsService.getAvailableDays(query, { id: req.userId!, roles: req.userRoles ?? [] });
   res.set('Cache-Control', 'no-store');
   res.json({ success: true, data: result });
 });

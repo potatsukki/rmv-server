@@ -23,12 +23,24 @@ describe('customer slot reservation identity', () => {
       date: '2026-11-26', type: 'office', flow: 'customer_booking',
       customerId: 'another-customer', salesStaffId: 'another-staff',
     });
-    expect(slots).toHaveBeenCalledWith(expect.objectContaining({ date: '2026-11-26', flow: 'customer_booking' }), 'signed-in-customer');
+    expect(slots).toHaveBeenCalledWith(expect.objectContaining({ date: '2026-11-26', flow: 'customer_booking' }), 'signed-in-customer', undefined);
     expect(slots.mock.calls[0]?.[0]).not.toHaveProperty('salesStaffId');
   });
 
   it('keeps staff availability separate from customer reservation flags', async () => {
     await invoke([Role.ADMIN], { date: '2026-11-26', type: 'office', flow: 'customer_booking', salesStaffId: 'staff-1' });
-    expect(slots).toHaveBeenCalledWith({ date: '2026-11-26', type: 'office', salesStaffId: 'staff-1' }, undefined);
+    expect(slots).toHaveBeenCalledWith({ date: '2026-11-26', type: 'office', salesStaffId: 'staff-1' }, undefined, undefined);
+  });
+
+  it('passes the project and the staff asking for an ocular schedule; customers cannot', async () => {
+    await invoke([Role.SALES_STAFF], { date: '2026-12-07', type: 'ocular', projectId: 'project-1' });
+    expect(slots).toHaveBeenLastCalledWith(
+      { date: '2026-12-07', type: 'ocular', projectId: 'project-1' },
+      undefined,
+      { id: 'signed-in-customer', roles: [Role.SALES_STAFF] },
+    );
+    await invoke([Role.CUSTOMER], { date: '2026-12-07', type: 'ocular', projectId: 'project-1' });
+    expect(slots.mock.calls.at(-1)?.[0]).not.toHaveProperty('projectId');
+    expect(slots.mock.calls.at(-1)?.[2]).toBeUndefined();
   });
 });

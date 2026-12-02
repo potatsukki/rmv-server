@@ -158,6 +158,7 @@ import {
   prepareProjectOcularSchedule,
   assertOcularWindowFree,
   getAvailableSlots,
+  getAvailableDays,
   ocularArrivalEstimate,
   reassignAppointmentSales,
   reviewAssignedAppointment,
@@ -343,6 +344,18 @@ describe('reassignAppointmentSales', () => {
     expect(createAndSendNotification).toHaveBeenCalledWith(
       'sales-1', 'appointment', 'New Appointment Assigned', expect.stringContaining('It is now confirmed on your schedule.'), '/appointments/appointment-1',
     );
+  });
+
+  it('lets only an appointment agent or admin change the sales staff of an ocular visit', async () => {
+    mockAppointmentFindById.mockResolvedValue(createAppointment({
+      type: AppointmentType.OCULAR,
+      status: AppointmentStatus.CONFIRMED,
+      salesStaffId: { toString: () => 'sales-0' },
+    }));
+
+    await expect(reassignAppointmentSales('appointment-1', { salesStaffId: 'sales-1' }, 'sales-0', [Role.SALES_STAFF]))
+      .rejects.toThrow('Only an appointment agent can change the sales staff of an ocular visit');
+    expect(mockUserFindOne).not.toHaveBeenCalled();
   });
 
   it('titles an ocular visit handed to other sales staff "Ocular Visit Assigned" (2026-11-28)', async () => {
@@ -711,6 +724,62 @@ describe('sales staff availability per time slot', () => {
     expect(mockGetCustomerBookedSlots).toHaveBeenCalledExactlyOnceWith('customer-1', '2026-11-27', expect.arrayContaining(['09:00', '10:00']));
     expect(slotByCode(result.slots, '09:00')).toMatchObject({ customerBooked: true, available: false, remaining: 0, customerBooking: booking });
     expect(slotByCode(result.slots, '10:00')).toMatchObject({ available: true, remaining: 2 });
+  });
+
+  it('leaves out the project customer own appointments when its sales staff schedules the ocular visit', async () => {
+    twoAvailableStaff();
+    vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    mockAppointmentFind.mockImplementation(() => selectLeanResult([]));
+    mockProjectFindOne.mockImplementationOnce(() => ({
+      select: () => ({ lean: async () => ({ customerId: { toString: () => 'customer-9' }, salesStaffId: { toString: () => 'sales-1' } }) }),
+    }));
+    const booking = { appointmentId: 'appt-2', appointmentNumber: 'APT-20261207-0001', type: 'office', date: '2026-12-07', slotCode: '10:00', status: 'confirmed', salesStaffAssigned: true };
+    mockGetCustomerBookedSlots.mockResolvedValueOnce(new Map([['10:00', booking]]));
+
+    const result = await getAvailableSlots(
+      { date: '2026-12-07', type: AppointmentType.OCULAR, projectId: 'a'.repeat(24), travelMinutes: 20, distanceKm: 8 },
+      undefined,
+      { id: 'sales-1', roles: [Role.SALES_STAFF] },
+    );
+    expect(mockGetCustomerBookedSlots).toHaveBeenCalledExactlyOnceWith('customer-9', '2026-12-07', expect.arrayContaining(['10:00']));
+    expect(slotByCode(result.slots, '10:00')).toMatchObject({ customerBooked: true, available: false });
+    expect(slotByCode(result.slots, '14:00')).toMatchObject({ available: true });
+  });
+
+  it('ignores the project for staff who are not its sales staff', async () => {
+    twoAvailableStaff();
+    vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    mockAppointmentFind.mockImplementation(() => selectLeanResult([]));
+    mockProjectFindOne.mockImplementationOnce(() => ({
+      select: () => ({ lean: async () => ({ customerId: { toString: () => 'customer-9' }, salesStaffId: { toString: () => 'sales-1' } }) }),
+    }));
+
+    await getAvailableSlots(
+      { date: '2026-12-07', type: AppointmentType.OCULAR, projectId: 'a'.repeat(24) },
+      undefined,
+      { id: 'sales-2', roles: [Role.SALES_STAFF] },
+    );
+    expect(mockGetCustomerBookedSlots).not.toHaveBeenCalled();
+  });
+
+  it('summarises a month for the staff date picker: closed, full, partial and open days', async () => {
+    twoAvailableStaff();
+    vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    mockHolidayFindOne.mockImplementation(async (filter: { date: string }) => (filter.date === '2026-12-25' ? { name: 'Christmas' } : null));
+    mockBlockedSlotExists.mockImplementation(async (filter: { date: string }) => filter.date === '2026-12-12');
+    mockAppointmentFind.mockImplementation((filter: { date: string }) => selectLeanResult(filter.date === '2026-12-10'
+      ? ['sales-a', 'sales-b'].map((salesStaffId) => ({ salesStaffId, date: '2026-12-10', slotCode: '10:00', type: AppointmentType.OFFICE, status: AppointmentStatus.CONFIRMED }))
+      : []));
+
+    const { days } = await getAvailableDays({ month: '2026-12', type: AppointmentType.OFFICE }, { id: 'sales-a', roles: [Role.SALES_STAFF] });
+    const day = (date: string) => days.find((entry) => entry.date === date);
+
+    expect(days).toHaveLength(31);
+    expect(day('2026-12-01')?.status).toBe('closed');
+    expect(day('2026-12-25')?.status).toBe('closed');
+    expect(day('2026-12-12')).toMatchObject({ status: 'full', available: 0 });
+    expect(day('2026-12-10')).toMatchObject({ status: 'partial', available: 6, total: 7 });
+    expect(day('2026-12-11')).toMatchObject({ status: 'open', available: 7 });
   });
 
   it('retains advance booking for shared slots outside customer office self-booking', async () => {

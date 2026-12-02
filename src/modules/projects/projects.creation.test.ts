@@ -1462,34 +1462,26 @@ describe('scheduleProjectOcular', () => {
     ]);
   });
 
-  it('hands only the ocular visit to another sales staff member; the project keeps its own staff', async () => {
+  it('always gives the ocular visit to the project own sales staff; another staff is refused', async () => {
     const otherStaffId = 'dddddddddddddddddddddddd';
-    const report = { _id: 'report-1', serviceType: 'gates', visitType: 'consultation', salesStaffId: actorId, save: vi.fn() };
-    mocks.reportFind.mockReturnValue({ sort: vi.fn().mockResolvedValue([report]) });
-    mocks.prepareOcularSchedule.mockResolvedValue(otherStaffId);
     mocks.resolveOcularVisitData.mockResolvedValue({ ...siteData, travelDurationMinutes: 55 });
 
-    await scheduleProjectOcular('project-1', { ...visit, salesStaffId: otherStaffId }, actorId, [Role.SALES_STAFF]);
+    // Only an appointment agent can hand the visit to someone else, after it is scheduled.
+    await expect(scheduleProjectOcular('project-1', { ...visit, salesStaffId: otherStaffId }, actorId, [Role.SALES_STAFF]))
+      .rejects.toThrow('appointment agent can reassign');
+    expect(mocks.prepareOcularSchedule).not.toHaveBeenCalled();
+    expect(mocks.appointmentCreate).not.toHaveBeenCalled();
 
-    // The chosen person's day is checked and locked, not the project owner's, for the visit's busy
-    // time only: the pinned site's route (55 min, 40 km) is passed to the schedule check.
+    // Sending the project's own staff (what the dialog does) works, and their busy time uses the route.
+    await scheduleProjectOcular('project-1', { ...visit, salesStaffId: actorId }, actorId, [Role.SALES_STAFF]);
     expect(mocks.prepareOcularSchedule).toHaveBeenCalledWith(expect.objectContaining({
-      salesStaffId: otherStaffId,
+      salesStaffId: actorId,
       route: { travelDurationMinutes: 55, distanceKm: 40 },
     }));
-    expect(mocks.appointmentCreate).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'ocular', salesStaffId: otherStaffId, travelDurationMinutes: 55, distanceKm: 40,
-    }));
-    expect(project.salesStaffId.toString()).toBe(actorId);
-    expect(report.salesStaffId).toBe(otherStaffId);
     expect(mocks.auditCreate).toHaveBeenCalledWith(expect.objectContaining({
       action: AuditAction.PROJECT_UPDATED,
-      details: expect.objectContaining({ action: 'ocular_scheduled', ocularStaffId: otherStaffId, ocularDelegated: true }),
+      details: expect.objectContaining({ action: 'ocular_scheduled', ocularStaffId: actorId }),
     }));
-    const ocularNotices = vi.mocked(createAndSendNotification).mock.calls.filter((call) => call[2] === 'Ocular Visit Assigned');
-    expect(ocularNotices).toEqual([
-      [otherStaffId, expect.anything(), 'Ocular Visit Assigned', expect.stringContaining('Gate project'), '/appointments/ocular-appointment-1'],
-    ]);
   });
 });
 

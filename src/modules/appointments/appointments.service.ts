@@ -55,6 +55,7 @@ import type {
   RescheduleCompleteInput,
   RecordOcularFeeInput,
   AvailableSlotsQuery,
+  AvailableDaysQuery,
   SubmitSiteDetailsInput,
   AgentCreateOcularInput,
   SubmitOcularLocationInput,
@@ -904,13 +905,31 @@ async function releaseSlotLock(
 
 // ── Get Available Slots ──
 
-export async function getAvailableSlots(query: AvailableSlotsQuery, customerId?: string) {
+/** The project's customer, when the staff asking may schedule that project's ocular visit. */
+async function ocularProjectCustomerId(projectId: string, actor: { id: string; roles: Role[] }) {
+  const project = await Project.findOne({ _id: projectId }).select('customerId salesStaffId').lean();
+  if (!project?.customerId) return undefined;
+  const mayManage = actor.roles.includes(Role.ADMIN) || project.salesStaffId?.toString() === actor.id;
+  return mayManage ? project.customerId.toString() : undefined;
+}
+
+export async function getAvailableSlots(
+  query: AvailableSlotsQuery,
+  customerId?: string,
+  /** Staff scheduling a project's ocular visit (with query.projectId). */
+  staffActor?: { id: string; roles: Role[] },
+) {
   const { date, type, salesStaffId } = query;
   const customerBooking = query.flow === 'customer_booking' && type === AppointmentType.OFFICE;
   const elapsedThrough = customerBooking ? assertCustomerBookingWindow(date) : undefined;
   await (customerBooking ? assertNotHoliday(date) : assertDateAvailable(date));
-  const customerBookedSlots = customerBooking && customerId
-    ? await getCustomerBookedSlots(customerId, date, SLOT_CODES)
+  // A project's ocular visit also leaves out times its customer already has an appointment.
+  const ocularCustomerId = type === AppointmentType.OCULAR && query.projectId && staffActor
+    ? await ocularProjectCustomerId(query.projectId, staffActor)
+    : undefined;
+  const bookedCustomerId = customerBooking ? customerId : ocularCustomerId;
+  const customerBookedSlots = bookedCustomerId
+    ? await getCustomerBookedSlots(bookedCustomerId, date, SLOT_CODES)
     : new Map<string, CustomerSlotBooking>();
   // A new ocular visit with a pinned site only needs its busy time free (travel there and back,
   // traffic allowance, 1.5 hr on site); without a route it needs the whole day.
@@ -926,7 +945,8 @@ export async function getAvailableSlots(query: AvailableSlotsQuery, customerId?:
       const time = formatSlotTime(slotCode);
       const customerBooking = customerBookedSlots.get(slotCode);
       if (customerBooking) {
-        // Only ever the signed-in customer's own appointment (customer_booking flow).
+        // The signed-in customer's own appointment (customer_booking flow), or the project
+        // customer's for staff scheduling that project's ocular visit.
         return { slotCode, time, available: false, remaining: 0, blocked: false, customerBooked: true, customerBooking };
       }
       if (elapsedThrough && slotCode <= elapsedThrough) {
@@ -955,6 +975,40 @@ export async function getAvailableSlots(query: AvailableSlotsQuery, customerId?:
       ? slots.map((slot) => slot.slotCode <= latestTime ? { ...slot, available: false, remaining: 0 } : slot)
       : slots,
   };
+}
+
+export type AvailableDayStatus = 'closed' | 'full' | 'partial' | 'open';
+
+/**
+ * Every day of a month for a staff date picker, from the same availability as getAvailableSlots:
+ * closed (past, before the advance lead, or a holiday), full (no free time), partial (free times
+ * left but others taken, e.g. by another appointment or ocular), or open.
+ */
+export async function getAvailableDays(query: AvailableDaysQuery, staffActor: { id: string; roles: Role[] }) {
+  const { month, ...slotQuery } = query;
+  const [year = 0, monthNumber = 1] = month.split('-').map(Number);
+  const daysInMonth = new Date(year, monthNumber, 0).getDate();
+  const dates = Array.from({ length: daysInMonth }, (_, index) => `${month}-${String(index + 1).padStart(2, '0')}`);
+
+  const summarize = async (date: string) => {
+    try {
+      await assertDateAvailable(date);
+    } catch (error) {
+      if (error instanceof AppError) return { date, status: 'closed' as AvailableDayStatus, available: 0, total: SLOT_CODES.length };
+      throw error;
+    }
+    const { slots } = await getAvailableSlots({ ...slotQuery, date }, undefined, staffActor);
+    const available = slots.filter((slot) => slot.available).length;
+    const status: AvailableDayStatus = available === 0 ? 'full' : available < slots.length ? 'partial' : 'open';
+    return { date, status, available, total: slots.length };
+  };
+
+  // A few days at a time: each day runs the per-slot availability queries.
+  const days: Awaited<ReturnType<typeof summarize>>[] = [];
+  for (let start = 0; start < dates.length; start += 5) {
+    days.push(...await Promise.all(dates.slice(start, start + 5).map(summarize)));
+  }
+  return { month, days };
 }
 
 // ── Customer: Request Appointment ──
@@ -1198,6 +1252,10 @@ async function reassignAppointmentSalesLocked(
 
   if (!isAdminOrAgent && !isAssignedSales) {
     throw AppError.forbidden('Only appointment agents, admins, or the assigned sales staff can reassign this appointment');
+  }
+  // Changing who takes an ocular visit is the appointment agent's job, not the sales staff's.
+  if (appointment.type === AppointmentType.OCULAR && !isAdminOrAgent) {
+    throw AppError.forbidden('Only an appointment agent can change the sales staff of an ocular visit');
   }
 
   const nextSalesStaff = await User.findOne({

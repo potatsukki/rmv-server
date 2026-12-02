@@ -20,6 +20,7 @@ import {
   submitOcularFeeProofSchema,
   declineOcularFeeSchema,
   availableSlotsQuerySchema,
+  availableDaysQuerySchema,
   appointmentQueueQuerySchema,
   submitSiteDetailsSchema,
   agentCreateOcularSchema,
@@ -38,6 +39,14 @@ router.get(
   authenticate,
   validate(availableSlotsQuerySchema, 'query'),
   ctrl.getAvailableSlots,
+);
+// Staff date pickers: which days of a month are full, partly taken, or free.
+router.get(
+  '/slots/days',
+  authenticate,
+  authorize(Role.SALES_STAFF, Role.ADMIN),
+  validate(availableDaysQuerySchema, 'query'),
+  ctrl.getAvailableDays,
 );
 
 // ── Customer Routes ──
