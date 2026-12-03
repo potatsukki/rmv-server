@@ -14,10 +14,12 @@ import { getFeePolicyConfig, type OcularFeeOnProceed } from '../config/config.se
 import { generateAndUploadReceipt, generateNextReceiptNumber } from '../payments/payments.service.js';
 import { OCULAR_TOLL_NOTE } from '../maps/maps.service.js';
 import { describeDeliveryFee, THIRD_PARTY_DELIVERY_LABEL } from '../delivery/delivery-rates.js';
+import { SHOP_DRAWING_ROW_PATTERN } from '../../utils/shop-drawing.js';
 
 export const DESIGN_FEE_STAGE_PREFIX = 'design-fee-';
 export const REVISION_FEE_STAGE_PREFIX = 'revision-fee-';
-const DESIGN_FEE_LABEL = 'Design Fee (Layout & Blueprint)';
+// Shown as "Shop Drawing" since QA #8 (2026-12-03); internal names keep "design fee".
+const DESIGN_FEE_LABEL = 'Shop Drawing';
 
 const roundMoney = (value: number) => Math.round(value * 100) / 100;
 
@@ -228,7 +230,7 @@ export async function acknowledgeDesignFee(projectId: string, customerId: string
   const project = await Project.findById(projectId);
   if (!project) throw AppError.notFound('Project not found');
   if (project.customerId.toString() !== customerId) throw AppError.forbidden('Only the project customer can acknowledge this fee');
-  throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
+  throw AppError.badRequest('Shop drawing fees are included in the project costing and are not collected separately.');
 }
 
 /** Retired collection entry point; keep a clear error for old clients and bookmarks. */
@@ -242,8 +244,8 @@ export async function recordDesignFeePayment(
 ): Promise<{ project: HydratedDocument<IProject>; payment: HydratedDocument<IPayment>; receiptNumber?: string }> {
   const project = await Project.findById(projectId);
   if (!project) throw AppError.notFound('Project not found');
-  if (project.designFee?.status === 'verified') throw AppError.conflict('The design fee for this project is already paid', ErrorCode.DUPLICATE_ENTRY);
-  throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
+  if (project.designFee?.status === 'verified') throw AppError.conflict('The shop drawing fee for this project is already paid', ErrorCode.DUPLICATE_ENTRY);
+  throw AppError.badRequest('Shop drawing fees are included in the project costing and are not collected separately.');
 }
 
 /** Cashier approved the customer's online (GCash) design fee payment. */
@@ -271,8 +273,8 @@ export async function completeDesignFeeOnlinePayment(
   await notifyRole(
     Role.ENGINEER,
     NotificationCategory.PROJECT,
-    'Design Fee Paid',
-    `The design fee for "${project.title}" is paid. The payment is kept as a credit against the project costing.`,
+    'Shop Drawing Paid',
+    `The shop drawing fee for "${project.title}" is paid. The payment is kept as a credit against the project costing.`,
     `/projects/${project._id}`,
   );
   return project;
@@ -511,7 +513,7 @@ export async function applyFeeCreditsToNewPlans<T extends PlanLike>(projectId: s
   const first = plans[0];
   if (!first) return plans;
   if (await Payment.exists({ stageId: `${DESIGN_FEE_STAGE_PREFIX}${projectId}`, paymentStatus: 'pending_verification' })) {
-    throw AppError.conflict('A previously submitted design fee payment is awaiting cashier review. Review it before creating the project payment plan so its credit is applied once.');
+    throw AppError.conflict('A previously submitted shop drawing payment is awaiting cashier review. Review it before creating the project payment plan so its credit is applied once.');
   }
   first._id ||= new Types.ObjectId();
   const multiplier = 1 + (first.surchargePercent || 0) / 100;
@@ -584,7 +586,7 @@ export async function getProjectFeeSummary(projectId: string) {
   // Informational only: these saved quotation rows are already included in projectCost.
   const designFeeRows = [...latestApprovedByItem.values()]
     .flatMap((bp) => bp.quotation?.lineItems ?? [])
-    .filter((row: { label?: string; amount?: number }) => /^design\s+fee\b/i.test(row.label?.trim() ?? '')
+    .filter((row: { label?: string; amount?: number }) => SHOP_DRAWING_ROW_PATTERN.test(row.label?.trim() ?? '')
       && Number.isFinite(row.amount) && Number(row.amount) >= 0);
   const costingDesignFee = designFeeRows.length
     ? { amount: roundMoney(designFeeRows.reduce((sum: number, row: { amount: number }) => sum + row.amount, 0)) }

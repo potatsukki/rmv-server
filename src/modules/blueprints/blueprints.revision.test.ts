@@ -4,14 +4,16 @@ const mocks = vi.hoisted(() => ({
   blueprintFindById: vi.fn(), blueprintFindOne: vi.fn(), blueprintFind: vi.fn(), blueprintCreate: vi.fn(),
   projectFindById: vi.fn(), draftFindOne: vi.fn(), draftUpdate: vi.fn(), draftFindById: vi.fn(),
   auditCreate: vi.fn(), auditFindOne: vi.fn(), userFindById: vi.fn(), notifyRole: vi.fn(), deleteFile: vi.fn(),
+  paymentPlanExists: vi.fn(), itemUpdate: vi.fn(), notifyCustomer: vi.fn(),
 }));
 vi.mock('../../models/index.js', () => ({
   Blueprint: { findById: mocks.blueprintFindById, findOne: mocks.blueprintFindOne, find: mocks.blueprintFind, create: mocks.blueprintCreate },
   BlueprintDraft: { findOne: mocks.draftFindOne, findOneAndUpdate: mocks.draftUpdate, findById: mocks.draftFindById },
-  Project: { findById: mocks.projectFindById }, ProjectItem: { countDocuments: async () => 0 }, PaymentPlan: {},
+  Project: { findById: mocks.projectFindById }, ProjectItem: { countDocuments: async () => 0, findByIdAndUpdate: mocks.itemUpdate },
+  PaymentPlan: { exists: mocks.paymentPlanExists },
   User: { findById: mocks.userFindById }, AuditLog: { create: mocks.auditCreate, findOne: mocks.auditFindOne },
 }));
-vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: vi.fn(), notifyRole: mocks.notifyRole, notifyUsers: vi.fn() }));
+vi.mock('../notifications/socket.service.js', () => ({ createAndSendNotification: mocks.notifyCustomer, notifyRole: mocks.notifyRole, notifyUsers: vi.fn() }));
 vi.mock('../notifications/email.service.js', () => ({ sendBlueprintUploadedEmail: vi.fn() }));
 vi.mock('../uploads/upload.service.js', () => ({ deleteFile: mocks.deleteFile }));
 vi.mock('../config/config.service.js', () => ({
@@ -128,10 +130,11 @@ describe('component-scoped blueprint revisions', () => {
     const result = await uploadRevision('bp-1', revisionUploadSchema.parse({
       blueprintKey: 'revised.pdf', designKey: 'revised.png', costingKey: 'changed.pdf', quotation: { total: 9999 },
     }), 'engineer-1');
+    // Sending the revised design is the engineer's approval again (QA #8/#9, 2026-12-03).
     expect(result).toMatchObject({
       blueprintKey: 'revised.pdf', designKey: 'revised.png', costingKey: 'original-costing.pdf',
-      blueprintApproved: false, costingApproved: true, quotation: bp.quotation,
-      quotationReviewStatus: 'sent_to_customer', quotationSentAt: bp.quotationSentAt,
+      blueprintApproved: true, costingApproved: true, quotation: bp.quotation, status: BlueprintStatus.APPROVED,
+      quotationReviewStatus: 'sent_to_customer', quotationSentAt: bp.quotationSentAt, quotationReviewedBy: 'engineer-1',
     });
     expect(mocks.notifyRole).not.toHaveBeenCalled();
   });
@@ -141,12 +144,11 @@ describe('component-scoped blueprint revisions', () => {
     const result = await uploadRevision('bp-1', revisionUploadSchema.parse({
       blueprintKey: 'changed.pdf', designKey: 'changed.png', quotation: { total: 4000 },
     }), 'engineer-1');
-    // The design stays approved; the new quotation waits for the customer's "Approve Billing"
-    // or "Request Revision" (user decision 2026-12-02: no auto-approval on send).
+    // Sending the revised quotation approves the design and billing (QA #8/#9, 2026-12-03).
     expect(result).toMatchObject({
       blueprintKey: 'original-blueprint.pdf', designKey: 'original-design.png',
-      blueprintApproved: true, costingApproved: false, quotation: { total: 4000 },
-      status: BlueprintStatus.UPLOADED,
+      blueprintApproved: true, costingApproved: true, quotation: { total: 4000 },
+      status: BlueprintStatus.APPROVED, quotationReviewedBy: 'engineer-1', quotationReviewedAt: expect.any(Date),
     });
   });
 
@@ -200,11 +202,11 @@ describe('component-scoped blueprint revisions', () => {
       mode: 'revision', sourceBlueprintId: 'bp-1', files: {}, deleteOne: vi.fn(),
       quotation: { lineItems: [{ label: 'Steel', quantity: 1, materials: '4000', labor: '' }] },
     });
-    // Sent to the customer, who now approves the billing or requests a revision.
+    // Sent and approved by the engineer; the customer goes on to the payment plan.
     expect(await finalizeBlueprintDraft('project-1', 'engineer-1')).toMatchObject({
       blueprintKey: 'original-blueprint.pdf', designKey: 'original-design.png',
-      quotation: { total: 4000 }, blueprintApproved: true, costingApproved: false,
-      quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.UPLOADED,
+      quotation: { total: 4000 }, blueprintApproved: true, costingApproved: true,
+      quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.APPROVED,
     });
   });
 
@@ -230,16 +232,51 @@ describe('component-scoped blueprint revisions', () => {
     expect(bp.save).toHaveBeenCalled();
   });
 
-  it('sends the quotation for the customer to approve: design approved, billing not (user decision 2026-12-02)', async () => {
+  it('sending the quotation approves the design and billing as reviewed by the engineer (QA #8/#9)', async () => {
     mocks.blueprintFindOne.mockResolvedValue(null);
     const result = await uploadBlueprint(uploadBlueprintSchema.parse({
       projectId: 'project-1', blueprintKey: 'blueprint.pdf', designKey: 'design.png',
       quotation: { total: 5000 },
     }), 'engineer-1');
-    // The design was approved in Design Review; the customer chooses Approve Billing or Request Revision.
     expect(result).toMatchObject({
-      blueprintApproved: true, costingApproved: false, quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.UPLOADED,
+      blueprintApproved: true, costingApproved: true, quotationReviewStatus: 'sent_to_customer', status: BlueprintStatus.APPROVED,
+      quotationReviewedBy: 'engineer-1', quotationReviewedAt: expect.any(Date), quotationSentAt: expect.any(Date),
     });
+    // The project is approved, so fabricators can be assigned.
+    const project = await mocks.projectFindById.mock.results[0]!.value;
+    expect(project.status).toBe(ProjectStatus.APPROVED);
+    // The customer is told to choose a payment plan; the cashier gets no quotation notice.
+    expect(mocks.notifyRole).not.toHaveBeenCalled();
+    expect(mocks.notifyCustomer).toHaveBeenCalledWith('customer-1', expect.anything(), 'Quotation Ready',
+      expect.stringContaining('Choose your payment plan, or request a revision before choosing one.'), expect.any(String));
+  });
+
+  it('lets the customer request a revision of an approved quotation until a payment plan exists (QA #9)', async () => {
+    const project = { _id: 'project-1', title: 'Railings', customerId: 'customer-1', engineerIds: ['engineer-1'], status: ProjectStatus.PAYMENT_PENDING, save: vi.fn() };
+    mocks.projectFindById.mockResolvedValue(project);
+    const bp = { ...source(), projectItemId: 'item-1', status: BlueprintStatus.APPROVED, blueprintApproved: true, costingApproved: true };
+    mocks.blueprintFindById.mockResolvedValue(bp);
+    await requestRevision('bp-1', requestRevisionSchema.parse({ notes: 'Lower the price', component: 'costing' }), 'customer-1');
+    expect(bp).toMatchObject({ status: BlueprintStatus.REVISION_REQUESTED, blueprintApproved: true, costingApproved: false });
+    expect(project.status).toBe(ProjectStatus.BLUEPRINT);
+    expect(mocks.itemUpdate).toHaveBeenCalledWith('item-1', { $set: { status: ProjectStatus.BLUEPRINT } });
+  });
+
+  it('refuses a revision once a payment plan was chosen (QA #9)', async () => {
+    const bp = { ...source(), status: BlueprintStatus.APPROVED, blueprintApproved: true, costingApproved: true };
+    mocks.blueprintFindById.mockResolvedValue(bp);
+    mocks.paymentPlanExists.mockResolvedValue({ _id: 'plan-1' });
+    await expect(requestRevision('bp-1', requestRevisionSchema.parse({ notes: 'Change it' }), 'customer-1'))
+      .rejects.toThrow('A payment plan was already chosen');
+    expect(bp.save).not.toHaveBeenCalled();
+    expect(bp.status).toBe(BlueprintStatus.APPROVED);
+  });
+
+  it('approving the billing of an older sent quotation approves the design too', async () => {
+    const bp = { ...source(), status: BlueprintStatus.UPLOADED, blueprintApproved: false, costingApproved: false };
+    mocks.blueprintFindById.mockResolvedValue(bp);
+    expect(await approveComponent('bp-1', { component: BlueprintComponent.COSTING }, 'customer-1'))
+      .toMatchObject({ blueprintApproved: true, costingApproved: true, status: BlueprintStatus.APPROVED });
   });
 
   it('allows blueprint work on an old unpaid design fee because the fee is now billed in costing', async () => {

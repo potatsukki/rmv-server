@@ -59,9 +59,9 @@ export async function resolveGcashTarget(target: GcashTarget, customerId: string
     const project = /^[a-f\d]{24}$/i.test(projectId) ? await Project.findById(projectId).session(session ?? null) : null;
     if (!project) throw AppError.notFound('Project not found');
     if (project.customerId.toString() !== customerId) throw AppError.forbidden('You can only pay for your own project');
-    if (!readOnly && !reviewExistingDesignPayment) throw AppError.badRequest('Design fees are included in the project costing and are not collected separately.');
+    if (!readOnly && !reviewExistingDesignPayment) throw AppError.badRequest('Shop drawing fees are included in the project costing and are not collected separately.');
     const fee = project.designFee;
-    if (!fee || !['pending', 'verified'].includes(String(fee.status))) throw AppError.badRequest('This project has no design fee to pay');
+    if (!fee || !['pending', 'verified'].includes(String(fee.status))) throw AppError.badRequest('This project has no shop drawing fee to pay');
     const awaitingReview = Boolean(await Payment.exists({ stageId: target.stageId, paymentStatus: 'pending_verification' }).session(session ?? null));
     return {
       project, designFee: fee, designFeePaid: fee.status === 'verified', designFeeAwaitingReview: awaitingReview,
@@ -116,7 +116,7 @@ export async function submitGcash(rawInput: SubmitGcashInput, customerId: string
     if (scope.booking?.ocularFeePaid || scope.stage?.status === PaymentStageStatus.VERIFIED || scope.designFeePaid) throw AppError.badRequest('Payment is already paid');
     if (scope.amount <= 0) throw AppError.badRequest('No payment is required');
     if (scope.designFee && !scope.designFee.acknowledgedAt) {
-      if (input.acknowledgeNonRefundable !== true) throw AppError.badRequest('Please confirm that the design fee is non-refundable before paying');
+      if (input.acknowledgeNonRefundable !== true) throw AppError.badRequest('Please confirm that the shop drawing fee is non-refundable before paying');
       scope.designFee.acknowledgedAt = new Date();
       scope.designFee.acknowledgedVia = 'customer';
       await scope.project!.save({ session });
@@ -256,7 +256,7 @@ export async function reviewGcash(paymentId: string, cashierId: string, roles: R
     if (decision === 'paid' && payment.duplicateReference) throw AppError.conflict(DUPLICATE_REFERENCE_MESSAGE);
     const scope = await resolveGcashTarget(payment.bookingId ? { bookingId: payment.bookingId.toString() } : { stageId: payment.stageId }, payment.customerId!.toString(), session, false, true);
     if (scope.booking?.ocularFeePaid || scope.stage?.status === PaymentStageStatus.VERIFIED || scope.designFeePaid) throw AppError.conflict('Payment is already paid');
-    if (recordCash && scope.designFee) throw AppError.badRequest('Record cash design fees from the Project Fees queue');
+    if (recordCash && scope.designFee) throw AppError.badRequest('Record cash shop drawing fees from the Project Fees queue');
     if (recordCash) {
       if (!scope.booking || scope.booking.ocularFeePaymentMethod !== PaymentMethod.CASH || scope.booking.ocularFeeStatus !== 'cash_pending') throw AppError.badRequest('Booking is not awaiting cash collection');
       payment.amountPaid = scope.amount;
