@@ -12,9 +12,11 @@ vi.mock('../../services/paymongo.service.js', async (importOriginal) => stubAll(
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
 import { Appointment, BlockedSlot, SalesAvailability, SlotLock, User } from '../../models/index.js';
-import { AppointmentStatus, AppointmentType, Role, ServiceType, type SlotCode } from '../../utils/constants.js';
+import { AppointmentStatus, AppointmentType, Role, ServiceType, SLOT_CODES, type SlotCode } from '../../utils/constants.js';
 import { describeOcularSchedule } from '../scheduling/travel-time.js';
-import { agentCreateAppointment, getAvailableDays, getAvailableSlots, reassignAppointmentSales, requestAppointment } from './appointments.service.js';
+import {
+  agentCreateAppointment, getAvailableDays, getAvailableSlots, prepareProjectOcularSchedule, reassignAppointmentSales, requestAppointment,
+} from './appointments.service.js';
 
 // A dedicated opt-in variable keeps this fixture separate from other integration suites.
 const uri = process.env.RMV_OCULAR_WINDOW_TEST_URI;
@@ -122,6 +124,43 @@ describe.runIf(Boolean(uri))('ocular round trip vs other bookings (guarded real 
     expect(slots.slots.filter((slot) => slot.available).map((slot) => slot.slotCode))
       .toEqual(['09:00', '10:00', '11:00', '13:00', '14:00', '15:00', '16:00']);
     expect(slots.staffSchedule).toEqual([]);
+  });
+
+  // 2026-12-03 QA OQ-F1: the Schedule Ocular dropdown offered times that saving then refused,
+  // because a customer request without staff yet needs the only sales staff. Both now agree.
+  it('offers exactly the ocular times that saving accepts when the only staff is needed by an unassigned request', async () => {
+    const date = '2026-12-08';
+    const route = { travelDurationMinutes: 30, distanceKm: 23.2 };
+    await requestAppointment({ ...office('13:00'), date }, otherCustomer, [Role.CUSTOMER]);
+    const projectCustomer = await user('project@example.test', Role.CUSTOMER);
+    const lookup = () => getAvailableSlots({ date, type: AppointmentType.OCULAR, salesStaffId: staff, travelMinutes: 30, distanceKm: 23.2 });
+    const saves = async () => {
+      const accepted: string[] = [];
+      for (const slotCode of SLOT_CODES) {
+        try {
+          await prepareProjectOcularSchedule({ customerId: projectCustomer, date, slotCode, salesStaffId: staff, route });
+          accepted.push(slotCode);
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'SLOT_LOCKED' });
+        }
+      }
+      return accepted;
+    };
+
+    const alone = await lookup();
+    const offered = alone.slots.filter((slot) => slot.available).map((slot) => slot.slotCode);
+    expect(offered).toEqual(await saves());
+    const held = alone.slots.filter((slot) => slot.heldForWaitingBooking);
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.every((slot) => !slot.available && !('staffBusy' in slot))).toBe(true);
+    const month = await getAvailableDays({ type: AppointmentType.OCULAR, salesStaffId: staff, travelMinutes: 30, distanceKm: 23.2, month: '2026-12' }, { id: staff, roles: [Role.SALES_STAFF] });
+    expect(month.days.find((day) => day.date === date)?.available).toBe(offered.length);
+
+    // A free colleague can take the request, so the staff gets those times back, and saving agrees.
+    await user('colleague@example.test', Role.SALES_STAFF);
+    const withColleague = await lookup();
+    expect(withColleague.slots.every((slot) => slot.available && !('heldForWaitingBooking' in slot))).toBe(true);
+    expect(await saves()).toEqual([...SLOT_CODES]);
   });
 
   it('still holds the return trip after the ocular is marked completed early', async () => {

@@ -639,24 +639,24 @@ async function getSlotAvailability(
   /** Office consultation or ocular visit: an ocular visit keeps its staff away for travel + 1.5 hr. */
   type: AppointmentType | string,
   appointmentId?: string,
-  /** Only count this sales staff (e.g. the project's own staff scheduling its ocular visit). */
-  onlySalesStaffId?: string,
   /** Ocular only: the site's route. Without one the ocular visit needs a staff member's whole day. */
   route?: OcularRoute,
 ) {
-  const snapshot = await loadSlotAvailability([dateStr], appointmentId, onlySalesStaffId);
-  return slotCapacity(snapshot, dateStr, slotCode, type, onlySalesStaffId, route);
+  const snapshot = await loadSlotAvailability([dateStr], appointmentId);
+  return slotCapacity(snapshot, dateStr, slotCode, type, undefined, route);
 }
 
-/** Request-local snapshot: read each collection once, rather than once per slot/day. */
-async function loadSlotAvailability(dates: string[], appointmentId?: string, onlySalesStaffId?: string) {
+/**
+ * Request-local snapshot: read each collection once, rather than once per slot/day. Always the
+ * whole sales staff pool: a one-staff lookup still needs it to keep staff for unassigned requests.
+ */
+async function loadSlotAvailability(dates: string[], appointmentId?: string) {
   const dateFilter = dates.length === 1 ? dates[0] : { $in: dates };
   // Sales staff are available by default unless an admin marked them Unavailable or On Leave.
   const salesStaff = await User.find({
     roles: Role.SALES_STAFF,
     isActive: true,
     availabilityStatus: { $nin: [StaffAvailabilityStatus.UNAVAILABLE, StaffAvailabilityStatus.ON_LEAVE] },
-    ...(onlySalesStaffId ? { _id: onlySalesStaffId } : {}),
   }).select('_id roles availabilityStatus').lean();
 
   const sessionsByUserId = await getOpenAvailabilitySessionsByUserIds(
@@ -712,7 +712,7 @@ function slotCapacity(
     .filter((entry) => entry.unavailableDates?.includes(dateStr))
     .map((entry) => String(entry.salesStaffId)));
   const eligibleIds = new Set(snapshot.salesStaffIds.filter((id) => !unavailableIds.has(id)));
-  if (eligibleIds.size === 0) return { available: false, remaining: 0, salesStaffIds: [] as string[], staffConflicts: [] };
+  if (eligibleIds.size === 0) return { available: false, remaining: 0, salesStaffIds: [] as string[], staffConflicts: [], heldForWaitingBooking: false };
 
   // A sales staff member is taken when one of their appointments on this date clashes with the
   // new one (appointmentsConflict): their busy times overlap. An ocular visit keeps its staff away
@@ -731,20 +731,23 @@ function slotCapacity(
       .filter((id): id is string => Boolean(id && eligibleIds.has(id))),
   );
   // Unassigned requests compete for the whole pool, not for one specific staff member.
-  const awaitingAssignment = onlySalesStaffId
-    ? 0
-    : staffNeededForUnassigned(scheduledAppointments.filter((appointment) => !appointment.salesStaffId));
+  const awaitingAssignment = staffNeededForUnassigned(scheduledAppointments.filter((appointment) => !appointment.salesStaffId));
   const remaining = Math.max(0, eligibleIds.size - assignedStaffIds.size - awaitingAssignment);
-  // The one staff member's own clashing appointments, earliest first, so a lookup can say why.
-  const staffConflicts = onlySalesStaffId
-    ? byBusyStart(scheduledAppointments.filter((appointment) => appointment.salesStaffId?.toString() === onlySalesStaffId))
-    : [];
+  const freeStaffIds = [...eligibleIds].filter((id) => !assignedStaffIds.has(id));
+  if (!onlySalesStaffId) return { available: remaining > 0, remaining, salesStaffIds: freeStaffIds, staffConflicts: [], heldForWaitingBooking: false };
 
+  // One staff member (the Schedule Ocular dialog): the same rule as saving (assertSlotAvailable,
+  // then assertSalesAvailable). They must be free, and taking them must still leave enough staff
+  // for the unassigned requests; otherwise the time is kept for those customers.
+  const staffFree = freeStaffIds.includes(onlySalesStaffId);
+  const available = staffFree && remaining > 0;
   return {
-    available: remaining > 0,
-    remaining,
-    salesStaffIds: [...eligibleIds].filter((id) => !assignedStaffIds.has(id)),
-    staffConflicts,
+    available,
+    remaining: available ? 1 : 0,
+    salesStaffIds: staffFree ? [onlySalesStaffId] : [],
+    // Their own clashing appointments, earliest first, so a lookup can say why.
+    staffConflicts: byBusyStart(scheduledAppointments.filter((appointment) => appointment.salesStaffId?.toString() === onlySalesStaffId)),
+    heldForWaitingBooking: staffFree && remaining === 0,
   };
 }
 
@@ -761,7 +764,7 @@ async function assertSlotAvailable(
     throw AppError.conflict('This slot has been blocked by an administrator', ErrorCode.SLOT_LOCKED);
   }
 
-  const capacity = await getSlotAvailability(dateStr, slotCode, type, appointmentId, undefined, route);
+  const capacity = await getSlotAvailability(dateStr, slotCode, type, appointmentId, route);
   if (!capacity.available) {
     throw AppError.conflict(
       type === AppointmentType.OCULAR
@@ -974,9 +977,10 @@ export async function getAvailableSlots(
 
   // A sales staff member is free in every slot whose busy time doesn't overlap one of their
   // appointments (an ocular visit keeps them away from leaving the shop until back). Also check
-  // admin/agent blocked slots. With salesStaffId, only that staff member counts.
+  // admin/agent blocked slots. With salesStaffId, that staff member must be free, and the pool
+  // must still have staff for unassigned requests (the same rule saving uses).
   const [snapshot, blockedSlots] = await Promise.all([
-    loadSlotAvailability([date], undefined, salesStaffId),
+    loadSlotAvailability([date]),
     BlockedSlot.find({ date, type }).select('slotCode').lean(),
   ]);
   const blockedCodes = new Set(blockedSlots.map((slot) => slot.slotCode));
@@ -1017,6 +1021,8 @@ export async function getAvailableSlots(
       ...(clash ? {
         staffBusy: { appointmentNumber: clash.appointmentNumber, ...staffBusyReason(clash, { type, slotCode, ...route }) },
       } : {}),
+      // The staff is free, but a customer request without staff yet needs them at this time.
+      ...(capacity?.heldForWaitingBooking ? { heldForWaitingBooking: true } : {}),
     };
   });
 
@@ -1050,7 +1056,7 @@ export async function getAvailableDays(query: AvailableDaysQuery, staffActor: { 
   const closedDay = (date: string) => ({ date, status: 'closed' as AvailableDayStatus, available: 0, total: SLOT_CODES.length });
   if (!bookableDates.length) return { month, days: dates.map(closedDay) };
   const [snapshot, holidays, blockedSlots, customerId] = await Promise.all([
-    loadSlotAvailability(bookableDates, undefined, salesStaffId),
+    loadSlotAvailability(bookableDates),
     Holiday.find({ date: { $in: bookableDates } }).select('date').lean(),
     BlockedSlot.find({ date: { $in: bookableDates }, type }).select('date slotCode').lean(),
     type === AppointmentType.OCULAR && query.projectId
