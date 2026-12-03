@@ -72,6 +72,8 @@ interface BlueprintDraftQuotationInput {
     quantity: number;
     materials: string;
     labor: string;
+    group?: string;
+    unit?: string;
   }>;
   fees?: string;
   deliveryFee?: {
@@ -227,6 +229,8 @@ function normalizeDraftQuotation(
       quantity: lineItem.quantity,
       materials: lineItem.materials,
       labor: lineItem.labor,
+      ...(lineItem.group !== undefined ? { group: lineItem.group } : {}),
+      ...(lineItem.unit !== undefined ? { unit: lineItem.unit } : {}),
     })),
     fees: quotation.fees ?? '',
     deliveryFee: quotation.deliveryFee ? {
@@ -334,12 +338,16 @@ export function buildQuotationFromDraft(
     .map((lineItem) => {
       const materials = Number(lineItem.materials) || 0;
       const labor = Number(lineItem.labor) || 0;
+      const group = lineItem.group?.trim();
+      const unit = lineItem.unit?.trim();
       return {
         label: lineItem.label,
         quantity: lineItem.quantity,
         materials,
         labor,
         amount: (materials + labor) * lineItem.quantity,
+        ...(group ? { group } : {}),
+        ...(unit ? { unit } : {}),
       };
     });
 
