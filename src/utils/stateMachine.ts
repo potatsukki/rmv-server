@@ -105,7 +105,9 @@ export const projectStateMachine = createStateMachine<ProjectStatus>({
   [ProjectStatus.SUBMITTED]: [ProjectStatus.BLUEPRINT, ProjectStatus.CANCELLED],
   [ProjectStatus.BLUEPRINT]: [ProjectStatus.APPROVED, ProjectStatus.PAYMENT_PENDING, ProjectStatus.CANCELLED],
   [ProjectStatus.APPROVED]: [ProjectStatus.PAYMENT_PENDING, ProjectStatus.BLUEPRINT, ProjectStatus.CANCELLED],
-  [ProjectStatus.PAYMENT_PENDING]: [ProjectStatus.FABRICATION, ProjectStatus.CANCELLED],
+  // PAYMENT_PENDING → BLUEPRINT: the customer requests a revision before choosing a payment
+  // plan, after a fabrication team was assigned (QA #9, 2026-12-03).
+  [ProjectStatus.PAYMENT_PENDING]: [ProjectStatus.FABRICATION, ProjectStatus.BLUEPRINT, ProjectStatus.CANCELLED],
   [ProjectStatus.READY_FOR_OCULAR]: [ProjectStatus.FABRICATION, ProjectStatus.CANCELLED],
   [ProjectStatus.FABRICATION]: [ProjectStatus.COMPLETED, ProjectStatus.CANCELLED],
   [ProjectStatus.COMPLETED]: [],

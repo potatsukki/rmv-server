@@ -22,7 +22,8 @@ describe('fabrication lifecycle compatibility and validation', () => {
   });
 
   it.each(['fabrication', 'welding_assembly', 'installation', 'finishing', 'quality_check', 'done'])('accepts canonical %s in API validation and the database model', (status) => {
-    const data = { projectId: '000000000000000000000001', updatedBy: '000000000000000000000002', status, notes: 'Progress recorded.' };
+    // Photos are required and notes optional since QA #9 (2026-12-03).
+    const data = { projectId: '000000000000000000000001', updatedBy: '000000000000000000000002', status, photoKeys: ['fabrication/stage.jpg'] };
     expect(createFabricationUpdateSchema.safeParse(data).success).toBe(true);
     expect(new FabricationUpdate(data).validateSync()).toBeUndefined();
     expect(normalizeFabricationStatus(status as FabricationStatus, DeliveryType.ON_SITE_INSTALLATION)).toBe(status);
@@ -33,5 +34,13 @@ describe('fabrication lifecycle compatibility and validation', () => {
     update.notes = 'Corrected notes.';
     expect(update.validateSync()).toBeUndefined();
     expect(update.status).toBe(FabricationStatus.TURNOVER);
+  });
+
+  it('requires at least one photo and no notes for a new update (QA #9)', () => {
+    const base = { projectId: '000000000000000000000001', status: FabricationStatus.FINISHING };
+    const noPhoto = createFabricationUpdateSchema.safeParse({ ...base, notes: 'Only notes' });
+    expect(noPhoto.success).toBe(false);
+    expect(createFabricationUpdateSchema.safeParse({ ...base, photoKeys: [] }).error?.issues[0]?.message).toBe('Add at least one photo');
+    expect(createFabricationUpdateSchema.safeParse({ ...base, photoKeys: ['a.jpg'] }).success).toBe(true);
   });
 });

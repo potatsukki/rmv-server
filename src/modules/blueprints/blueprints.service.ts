@@ -10,7 +10,7 @@ import {
   AuditAction, NotificationCategory, Role, PaymentStageStatus, DeliveryType,
 } from '../../utils/constants.js';
 import { blueprintStateMachine, projectStateMachine } from '../../utils/stateMachine.js';
-import { createAndSendNotification, notifyRole, notifyUsers } from '../notifications/socket.service.js';
+import { createAndSendNotification, notifyUsers } from '../notifications/socket.service.js';
 import { sendBlueprintUploadedEmail } from '../notifications/email.service.js';
 import { getInstallmentConfig } from '../config/config.service.js';
 import { deleteFile } from '../uploads/upload.service.js';
@@ -494,18 +494,21 @@ async function restoreReleasedQuotation<T extends IBlueprint | null>(blueprint: 
   return blueprint;
 }
 
-async function notifyCustomerAndCashierQuotationReady(
+/**
+ * The engineer reviewed, approved and sent the quotation (QA #8/#9, 2026-12-03). The customer and
+ * the assigned sales staff are told; the cashier is not (they only verify payments).
+ */
+async function notifyQuotationSent(
   project: { _id: Types.ObjectId; title: string; customerId: Types.ObjectId | string; salesStaffId?: Types.ObjectId | string | null },
   projectItemId?: Types.ObjectId | string | null,
 ) {
   const link = buildProjectBlueprintLink(project._id.toString(), projectItemId?.toString());
 
-  // The assigned sales staff follows the customer's quotation too.
   await notifyUsers(
     [project.salesStaffId],
     NotificationCategory.BLUEPRINT,
     'Quotation Sent to Customer',
-    `The blueprint and quotation for "${project.title}" were sent to the customer for review.`,
+    `The engineer reviewed and approved the blueprint and quotation for "${project.title}" and sent them to the customer.`,
     link,
   );
 
@@ -513,15 +516,7 @@ async function notifyCustomerAndCashierQuotationReady(
     project.customerId,
     NotificationCategory.BLUEPRINT,
     'Quotation Ready',
-    `The quotation for "${project.title}" is ready for review.`,
-    link,
-  );
-
-  await notifyRole(
-    Role.CASHIER,
-    NotificationCategory.BLUEPRINT,
-    'Quotation Issued',
-    `A customer-facing quotation for "${project.title}" has been issued for finance records.`,
+    `The engineer reviewed and approved the design and quotation for "${project.title}". Choose your payment plan, or request a revision before choosing one.`,
     link,
   );
 }
@@ -651,11 +646,12 @@ export async function uploadBlueprint(
     uploadedBy,
     quotation: withWorkingDaysDuration(input.quotation),
     quotationReviewStatus: input.quotation ? 'sent_to_customer' : 'draft',
-    // The design was approved in Design Review, so it counts as approved once the quotation
-    // is sent. Billing is the customer's choice (user decision 2026-12-02): they either
-    // "Approve Billing" (then choose a payment plan) or "Request Revision".
+    // The engineer reviews and approves the blueprint and costing with "Review & Send Quotation"
+    // (QA #8/#9, 2026-12-03): sending approves the design and billing. The customer goes straight
+    // to the payment plan and may still request a revision before choosing one.
     blueprintApproved: Boolean(input.quotation),
-    costingApproved: false,
+    costingApproved: Boolean(input.quotation),
+    ...(input.quotation ? { quotationReviewedBy: uploadedBy, quotationReviewedAt: new Date(), quotationSentAt: new Date() } : {}),
   });
 
   if ([ProjectStatus.SUBMITTED, ProjectStatus.APPROVED].includes(project.status)) {
@@ -704,7 +700,9 @@ export async function uploadBlueprint(
       project.customerId,
       NotificationCategory.BLUEPRINT,
       'Blueprint Uploaded',
-      `A blueprint (Version 1) has been uploaded for your project "${project.title}". Please review and approve.`,
+      input.quotation
+        ? `The engineer reviewed and approved the blueprint (Version 1) and quotation for "${project.title}". Choose your payment plan, or request a revision before choosing one.`
+        : `A blueprint (Version 1) has been uploaded for your project "${project.title}".`,
       buildProjectBlueprintLink(project._id.toString(), input.projectItemId),
     );
 
@@ -716,7 +714,7 @@ export async function uploadBlueprint(
   }
 
   if (input.quotation) {
-    await notifyCustomerAndCashierQuotationReady(project, blueprint.projectItemId);
+    await notifyQuotationSent(project, blueprint.projectItemId);
   }
 
   return blueprint;
@@ -751,6 +749,11 @@ export async function uploadRevision(
     ? withWorkingDaysDuration(input.quotation) ?? currentBlueprint.quotation
     : currentBlueprint.quotation;
   const hasNewQuotation = isCostingRevision && Boolean(input.quotation);
+  // Sending a revision is the engineer's review and approval again (QA #8/#9): both parts are
+  // approved once a quotation is with the customer.
+  const sentToCustomer = Boolean(quotation) && (
+    hasNewQuotation || (!isCostingRevision && currentBlueprint.quotationReviewStatus === 'sent_to_customer')
+  );
   const blueprintKey = isCostingRevision ? currentBlueprint.blueprintKey : input.blueprintKey ?? currentBlueprint.blueprintKey;
   const designKey = isCostingRevision ? currentBlueprint.designKey : input.designKey ?? currentBlueprint.designKey;
   if (!blueprintKey || !designKey) {
@@ -770,16 +773,16 @@ export async function uploadRevision(
     blueprintKey,
     designKey,
     costingKey: isCostingRevision ? input.costingKey ?? currentBlueprint.costingKey : currentBlueprint.costingKey,
-    blueprintApproved: hasNewQuotation || (isCostingRevision ? currentBlueprint.blueprintApproved : false),
-    // A revised quotation always goes back to the customer to approve (see uploadBlueprint).
-    costingApproved: isCostingRevision ? false : currentBlueprint.costingApproved,
+    blueprintApproved: sentToCustomer,
+    costingApproved: sentToCustomer,
     uploadedBy,
     quotation,
     quotationReviewStatus: hasNewQuotation ? 'sent_to_customer' : currentBlueprint.quotationReviewStatus,
-    quotationReviewedBy: isCostingRevision ? undefined : currentBlueprint.quotationReviewedBy,
-    quotationReviewedAt: isCostingRevision ? undefined : currentBlueprint.quotationReviewedAt,
+    quotationReviewedBy: sentToCustomer ? uploadedBy : undefined,
+    quotationReviewedAt: sentToCustomer ? new Date() : undefined,
     quotationSentAt: hasNewQuotation ? new Date() : currentBlueprint.quotationSentAt,
   });
+  if (sentToCustomer) await saveBlueprintAndSyncIfFullyApproved(blueprint, project);
 
 
   await AuditLog.create({
@@ -828,7 +831,7 @@ export async function uploadRevision(
   }
 
   if (hasNewQuotation) {
-    await notifyCustomerAndCashierQuotationReady(project, blueprint.projectItemId);
+    await notifyQuotationSent(project, blueprint.projectItemId);
   }
 
   return blueprint;
@@ -866,11 +869,10 @@ export async function approveComponent(
     throw AppError.badRequest('Customer billing approval is available only after the quotation has been sent to the customer.');
   }
 
-  if (input.component === BlueprintComponent.BLUEPRINT) {
-    blueprint.blueprintApproved = true;
-  } else {
-    blueprint.costingApproved = true;
-  }
+  // Only quotations sent before QA #8/#9 still wait for the customer. Approving the billing
+  // approves the design too, as the engineer approves both when sending now.
+  blueprint.blueprintApproved = true;
+  if (input.component === BlueprintComponent.COSTING) blueprint.costingApproved = true;
 
   if (blueprint.quotation && Number(blueprint.quotation.total || 0) <= 0) {
     blueprint.quotation.total = 1;
@@ -906,13 +908,13 @@ export async function approveComponent(
 
   // Notify engineer
   const notifyMessage = blueprint.status === BlueprintStatus.APPROVED
-    ? `Blueprint and costing for "${project.title}" have been fully approved.`
+    ? `The customer approved the design and billing for "${project.title}".`
     : `Customer approved the ${input.component} for "${project.title}".`;
 
   await notifyUsers(
     [blueprint.uploadedBy, project.salesStaffId],
     NotificationCategory.BLUEPRINT,
-    blueprint.status === BlueprintStatus.APPROVED ? 'Blueprint Fully Approved' : 'Component Approved',
+    blueprint.status === BlueprintStatus.APPROVED ? 'Design & Billing Approved' : 'Component Approved',
     notifyMessage,
     buildProjectBlueprintLink(project._id.toString(), blueprint.projectItemId?.toString()),
   );
@@ -939,14 +941,25 @@ export async function requestRevision(
   }
 
   blueprintStateMachine.assertTransition(blueprint.status, BlueprintStatus.REVISION_REQUESTED);
+  // Sending approves the design and billing, so the customer may still ask for a revision
+  // until they choose a payment plan (QA #9, 2026-12-03).
+  if (await PaymentPlan.exists({ projectId: project._id })) {
+    throw AppError.badRequest('A payment plan was already chosen. Contact RMV for changes to the design or price.');
+  }
   // Free revisions first; after that each request needs the customer's non-refundable fee acknowledgment.
   const revisionFee = await prepareRevisionFee(blueprint.version, input.acknowledgeRevisionFee);
 
-  // If the blueprint was already fully approved, revert the project back to BLUEPRINT stage
-  if (blueprint.status === BlueprintStatus.APPROVED && project.status === ProjectStatus.APPROVED) {
+  // If the blueprint was already fully approved, revert the project back to BLUEPRINT stage.
+  // A fabrication team may already be assigned (payment pending, no plan yet); it stays, but
+  // nothing starts until the revised quotation is sent and a payment plan is chosen.
+  if (blueprint.status === BlueprintStatus.APPROVED
+    && [ProjectStatus.APPROVED, ProjectStatus.PAYMENT_PENDING].includes(project.status)) {
     projectStateMachine.assertTransition(project.status, ProjectStatus.BLUEPRINT);
     project.status = ProjectStatus.BLUEPRINT;
     await project.save();
+  }
+  if (blueprint.status === BlueprintStatus.APPROVED && blueprint.projectItemId) {
+    await ProjectItem.findByIdAndUpdate(blueprint.projectItemId, { $set: { status: ProjectStatus.BLUEPRINT } });
   }
 
   blueprint.status = BlueprintStatus.REVISION_REQUESTED;
@@ -1363,10 +1376,9 @@ export async function approveAndSendQuotation(
   blueprint.quotationReviewedBy = adminId as any;
   blueprint.quotationReviewedAt = new Date();
   blueprint.quotationSentAt = new Date();
-  // The design counts as approved once the quotation is sent; the customer approves the
-  // billing themselves (or requests a revision).
+  // Sending approves the design and billing (QA #8/#9); the customer goes on to the payment plan.
   blueprint.blueprintApproved = true;
-  blueprint.costingApproved = false;
+  blueprint.costingApproved = true;
   await saveBlueprintAndSyncIfFullyApproved(blueprint, project);
 
   await AuditLog.create([
@@ -1400,7 +1412,7 @@ export async function approveAndSendQuotation(
     },
   ]);
 
-  await notifyCustomerAndCashierQuotationReady(project, blueprint.projectItemId);
+  await notifyQuotationSent(project, blueprint.projectItemId);
 
   return blueprint;
 }

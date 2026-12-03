@@ -691,7 +691,7 @@ export async function seedDefaultConfigs(): Promise<void> {
     },
     design_fee_amount: {
       value: DEFAULT_DESIGN_FEE_AMOUNT,
-      description: 'Suggested design (layout and blueprint) line-item amount in engineer costing; collected through the project payment plan',
+      description: 'Shop Drawing amount: the fixed line in engineer costing; collected through the project payment plan',
     },
     revision_fee_amount: {
       value: DEFAULT_REVISION_FEE_AMOUNT,
