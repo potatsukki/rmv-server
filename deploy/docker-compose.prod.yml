@@ -96,9 +96,6 @@ services:
     image: nginx:1.27-alpine
     container_name: rmv-nginx
     restart: unless-stopped
-    # Reload every 6h so certs renewed by the certbot service are picked up
-    # without waiting for a deploy (nginx only reads certs on start/reload).
-    command: /bin/sh -c 'while :; do sleep 6h & wait $${!}; nginx -s reload; done & exec nginx -g "daemon off;"'
     ports:
       - "80:80"
       - "443:443"
