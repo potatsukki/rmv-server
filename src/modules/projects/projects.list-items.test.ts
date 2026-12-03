@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   projectItemBulkWrite: vi.fn(),
   blueprintAggregate: vi.fn(),
   appointmentFind: vi.fn(),
+  planFind: vi.fn(),
 }));
 
 vi.mock('../../models/index.js', () => ({
@@ -23,7 +24,7 @@ vi.mock('../../models/index.js', () => ({
   AuditLog: {},
   VisitReport: {},
 }));
-vi.mock('../../models/Payment.js', () => ({ PaymentPlan: {} }));
+vi.mock('../../models/Payment.js', () => ({ PaymentPlan: { find: mocks.planFind } }));
 vi.mock('../../models/Blueprint.js', () => ({ Blueprint: { aggregate: mocks.blueprintAggregate } }));
 vi.mock('../notifications/socket.service.js', () => ({
   createAndSendNotification: vi.fn(), notifyRole: vi.fn(),
@@ -47,9 +48,12 @@ function queryChain<T>(result: T) {
   return chain;
 }
 
+const planQuery = <T>(plans: T) => ({ select: () => ({ lean: () => ({ exec: vi.fn().mockResolvedValue(plans) }) }) });
+
 describe('listProjects project-item fallback', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.planFind.mockReturnValue(planQuery([]));
   });
 
   it.each([Role.SALES_STAFF, Role.ENGINEER, Role.ADMIN])('filters initial-design declines before paging and counting while keeping %s scope', async (role) => {
@@ -160,6 +164,31 @@ describe('listProjects project-item fallback', () => {
     expect(result.items[2].ocularVisitStatus).toBeUndefined();
     expect(mocks.appointmentFind).toHaveBeenCalledOnce();
     expect(mocks.appointmentFind).toHaveBeenCalledWith({ _id: { $in: ['ocular-1', 'ocular-2'] } });
+  });
+
+  it('tells each project which payment plan the customer chose, with one batch lookup (QA 2026-12-03)', async () => {
+    const projects = [
+      { _id: 'full-1', serviceType: 'railings', status: ProjectStatus.PAYMENT_PENDING },
+      { _id: 'inst-1', serviceType: 'gates', status: ProjectStatus.PAYMENT_PENDING },
+      { _id: 'mixed-1', serviceType: 'doors', status: ProjectStatus.PAYMENT_PENDING },
+      { _id: 'none-1', serviceType: 'stairs', status: ProjectStatus.APPROVED },
+    ];
+    mocks.projectFind.mockReturnValue(queryChain(projects));
+    mocks.projectCountDocuments.mockResolvedValue(4);
+    mocks.projectItemFind.mockReturnValue(queryChain(projects.map((p) => ({ projectId: p._id, serviceType: p.serviceType }))));
+    mocks.blueprintAggregate.mockResolvedValue([]);
+    mocks.planFind.mockReturnValue(planQuery([
+      { projectId: 'full-1', isPayInFull: true },
+      { projectId: 'inst-1', isPayInFull: false },
+      { projectId: 'mixed-1', isPayInFull: true },
+      { projectId: 'mixed-1', isPayInFull: false },
+    ]));
+
+    const result = await listProjects({}, 'customer-1', [Role.CUSTOMER]);
+
+    expect(result.items.map((item: any) => item.paymentType)).toEqual(['full', 'installment', 'installment', null]);
+    expect(mocks.planFind).toHaveBeenCalledOnce();
+    expect(mocks.planFind).toHaveBeenCalledWith({ projectId: { $in: ['full-1', 'inst-1', 'mixed-1', 'none-1'] } });
   });
 
   it('lists every project of the customer, with or without a signed contract (user decision 2026-11-26)', async () => {

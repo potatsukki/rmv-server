@@ -24,7 +24,10 @@ vi.mock('../../models/index.js', () => ({
   AuditLog: {},
   VisitReport: { find: mocks.visitReportFind, findById: mocks.visitReportFindById, findOne: vi.fn() },
 }));
-vi.mock('../../models/Payment.js', () => ({ PaymentPlan: {} }));
+// getProjectById reads the chosen payment plan type; none here.
+vi.mock('../../models/Payment.js', () => ({
+  PaymentPlan: { find: () => ({ select: () => ({ lean: () => ({ exec: async () => [] }) }) }) },
+}));
 vi.mock('../../models/Blueprint.js', () => ({ Blueprint: {} }));
 vi.mock('../notifications/socket.service.js', () => ({
   createAndSendNotification: vi.fn(), notifyRole: vi.fn(),

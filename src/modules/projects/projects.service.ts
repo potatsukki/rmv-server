@@ -3321,6 +3321,7 @@ export async function getProjectById(
   if (ocularVisitStatus) projectWithItems.ocularVisitStatus = ocularVisitStatus;
   if (consultation?.appointmentNumber) projectWithItems.appointmentNumber = consultation.appointmentNumber;
   if (ocularAppointmentNumber) projectWithItems.ocularAppointmentNumber = ocularAppointmentNumber;
+  projectWithItems.paymentType = (await paymentTypesByProject([project._id])).get(String(project._id)) ?? null;
   if (ACTIVE_FABRICATION_STATUSES.includes(project.status as ProjectStatus)) {
     projectWithItems.deliveryDateUnlocked = await isDeliveryDateUnlocked(project);
     projectWithItems.deliveryDateUnlockStage = deliveryDateUnlockStage(project.deliveryType).label;
@@ -3480,13 +3481,31 @@ export async function repairMissingProjectNumbers() {
  * Replaces the previous N+1 pattern (ensureProjectItems per project + enrichWithBlueprintStatus)
  * with 2-4 bulk queries regardless of project count.
  */
+export type ProjectPaymentType = 'full' | 'installment';
+
+/**
+ * The payment plan the customer chose, per project: 'full' when every plan is pay-in-full (same
+ * rule as the contract), else 'installment'. Projects without a plan are left out. The web shows
+ * "For Full Payment" / "For Down Payment" / "For Payment" from it (QA 2026-12-03).
+ */
+export async function paymentTypesByProject(projectIds: Array<Types.ObjectId | string>) {
+  const types = new Map<string, ProjectPaymentType>();
+  if (!projectIds.length) return types;
+  const plans = await PaymentPlan.find({ projectId: { $in: projectIds } }).select('projectId isPayInFull').lean().exec();
+  for (const plan of plans) {
+    const key = String(plan.projectId);
+    types.set(key, plan.isPayInFull && types.get(key) !== 'installment' ? 'full' : 'installment');
+  }
+  return types;
+}
+
 async function enrichProjectsForList(projects: any[]) {
   if (!projects.length) return projects;
   const projectIds = projects.map((p) => p._id);
   const ocularAppointmentIds = [...new Set(projects.map((p) => p.ocularAppointmentId).filter(Boolean))];
 
   // 1. Batch-fetch latest blueprint status + existing project items in parallel
-  const [latestBlueprints, existingItems, ocularAppointments] = await Promise.all([
+  const [latestBlueprints, existingItems, ocularAppointments, paymentTypes] = await Promise.all([
     Blueprint.aggregate([
       { $match: { projectId: { $in: projectIds } } },
       { $sort: { version: -1 } },
@@ -3498,6 +3517,7 @@ async function enrichProjectsForList(projects: any[]) {
     ocularAppointmentIds.length
       ? Appointment.find({ _id: { $in: ocularAppointmentIds } }).select('_id status').lean()
       : [],
+    paymentTypesByProject(projectIds),
   ]);
 
   const bpMap = new Map(latestBlueprints.map((b) => [String(b._id), b.status]));
@@ -3562,6 +3582,7 @@ async function enrichProjectsForList(projects: any[]) {
     const obj = { ...p };
     if (obj.ocularAppointmentId) obj.ocularVisitStatus = ocularStatusMap.get(String(obj.ocularAppointmentId));
     obj.latestBlueprintStatus = bpMap.get(String(obj._id)) || null;
+    obj.paymentType = paymentTypes.get(String(obj._id)) ?? null;
     obj.items = itemMap.get(String(obj._id)) || [];
     return obj;
   });

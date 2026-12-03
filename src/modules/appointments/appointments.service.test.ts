@@ -987,18 +987,28 @@ describe('sales staff availability per time slot', () => {
     expect(slotByCode(result.slots, '11:00')).toMatchObject({ available: true, remaining: 2 });
   });
 
-  it("shows only the given sales staff member's own free slots", async () => {
+  it("leaves the given sales staff member's slots open when a colleague can take an unassigned request", async () => {
     twoAvailableStaff();
-    mockUserFind.mockImplementation(() => selectLeanResult([
-      { _id: 'sales-b', roles: [Role.SALES_STAFF], availabilityStatus: StaffAvailabilityStatus.AVAILABLE },
-    ]));
-    // An unassigned request does not take sales-b's own slot.
     mockAppointmentFind.mockImplementation(() => selectLeanResult([{ salesStaffId: undefined, slotCode: '09:00' }]));
 
     const result = await getAvailableSlots({ date: '2026-09-10', type: AppointmentType.OCULAR, salesStaffId: 'sales-b' });
 
-    expect(mockUserFind).toHaveBeenCalledWith(expect.objectContaining({ _id: 'sales-b' }));
     expect(result.slots.every((slot) => slot.available && slot.remaining === 1)).toBe(true);
+    expect(result.slots.some((slot) => 'heldForWaitingBooking' in slot)).toBe(false);
+  });
+
+  it('keeps a time for an unassigned request when the given sales staff member is the only one left (as saving does)', async () => {
+    twoAvailableStaff();
+    mockUserFind.mockImplementation(() => selectLeanResult([
+      { _id: 'sales-b', roles: [Role.SALES_STAFF], availabilityStatus: StaffAvailabilityStatus.AVAILABLE },
+    ]));
+    mockAppointmentFind.mockImplementation(() => selectLeanResult([{ salesStaffId: undefined, slotCode: '09:00' }]));
+
+    const result = await getAvailableSlots({ date: '2026-09-10', type: AppointmentType.OFFICE, salesStaffId: 'sales-b' });
+
+    expect(slotByCode(result.slots, '09:00')).toMatchObject({ available: false, remaining: 0, heldForWaitingBooking: true });
+    expect(slotByCode(result.slots, '10:00')).toMatchObject({ available: true, remaining: 1 });
+    expect(slotByCode(result.slots, '10:00')).not.toHaveProperty('heldForWaitingBooking');
   });
 
   it('rejects an ocular visit at a time that is not a real slot', async () => {
