@@ -13,6 +13,7 @@ vi.mock('../delivery/delivery-fee.service.js', () => ({ getDeliveryChargeInfo: m
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() } }));
 
 import { buildQuotationFromDraft, resolveDraftDeliveryFee } from './blueprints.service.js';
+import { upsertBlueprintDraftSchema } from './blueprints.validation.js';
 import { DeliveryType } from '../../utils/constants.js';
 
 const project = { _id: 'project-1', deliveryType: DeliveryType.ON_SITE_INSTALLATION };
@@ -41,6 +42,32 @@ describe('third-party delivery fee on the quotation', () => {
       { label: 'Design Fee (Layout & Blueprint)', quantity: 1, amount: 1000 },
     ] });
     expect(quotation.paymentMilestones?.reduce((sum, row) => sum + (row.amount ?? 0), 0)).toBe(4600);
+  });
+
+  it('keeps costing row names and units without changing amounts, and drops blank rows', () => {
+    const quotation = buildQuotationFromDraft({
+      lineItems: [
+        { label: 'Tube Material: SS304 tubular', quantity: 3, materials: '1200', labor: '', group: ' Materials (SS304, Brushed) ', unit: 'length' },
+        { label: '', quantity: 1, materials: '', labor: '', group: 'Fabrication Works', unit: '' },
+        { label: 'Old row', quantity: 1, materials: '500', labor: '' },
+        { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: '1000', labor: '' },
+      ],
+    }, DeliveryType.ON_SITE_INSTALLATION, null)!;
+    expect(quotation.total).toBe(5100);
+    expect(quotation.lineItems).toEqual([
+      { label: 'Tube Material: SS304 tubular', quantity: 3, materials: 1200, labor: 0, amount: 3600, group: 'Materials (SS304, Brushed)', unit: 'length' },
+      { label: 'Old row', quantity: 1, materials: 500, labor: 0, amount: 500 },
+      { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, labor: 0, amount: 1000 },
+    ]);
+    expect(quotation.paymentMilestones?.reduce((sum, row) => sum + (row.amount ?? 0), 0)).toBe(5100);
+  });
+
+  it('accepts costing row names and units in a saved draft', () => {
+    const parsed = upsertBlueprintDraftSchema.parse({
+      mode: 'initial',
+      quotation: { lineItems: [{ label: '', quantity: 1, materials: '', labor: '', group: '', unit: 'pcs' }] },
+    });
+    expect(parsed.quotation.lineItems).toEqual([{ label: '', quantity: 1, materials: '', labor: '', group: '', unit: 'pcs' }]);
   });
 
   it('includes design work as an ordinary quotation row exactly once, with delivery and milestone totals reconciled', () => {

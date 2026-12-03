@@ -113,6 +113,9 @@ export interface IBlueprint extends Document {
       materials: number;
       labor: number;
       amount: number;
+      /** Costing row (group) name; optional, older quotations have none. */
+      group?: string;
+      unit?: string;
     }[];
     breakdown?: string;
   };
@@ -239,6 +242,8 @@ const blueprintSchema = new Schema<IBlueprint>(
         materials: { type: Number, required: true, min: 0 },
         labor: { type: Number, required: true, min: 0 },
         amount: { type: Number, required: true, min: 0 },
+        group: String,
+        unit: String,
       }],
       breakdown: String,
     },

@@ -13,6 +13,8 @@ export interface IBlueprintDraftQuotationLineItem {
   quantity: number;
   materials: string;
   labor: string;
+  group?: string;
+  unit?: string;
 }
 
 export interface IBlueprintDraftQuotationMilestone {
@@ -105,6 +107,8 @@ const blueprintDraftLineItemSchema = new Schema<IBlueprintDraftQuotationLineItem
     quantity: { type: Number, required: true, min: 1 },
     materials: { type: String, default: '' },
     labor: { type: String, default: '' },
+    group: String,
+    unit: String,
   },
   { _id: false },
 );

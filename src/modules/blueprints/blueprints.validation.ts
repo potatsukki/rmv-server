@@ -49,6 +49,9 @@ const quotationSchema = z.object({
     materials: z.number().min(0),
     labor: z.number().min(0),
     amount: z.number().min(0),
+    /** Costing row (group) name shown to the engineer and customer; optional. */
+    group: z.string().trim().max(100).optional(),
+    unit: z.string().trim().max(20).optional(),
   })).optional(),
   breakdown: z.string().max(5000).optional(),
 });
@@ -124,6 +127,8 @@ const draftQuotationSchema = z.object({
     quantity: z.number().min(1),
     materials: z.string().max(100),
     labor: z.string().max(100),
+    group: z.string().max(100).optional(),
+    unit: z.string().max(20).optional(),
   })).max(100).optional(),
   fees: z.string().max(100).optional(),
   deliveryFee: z.object({
