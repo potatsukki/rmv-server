@@ -814,7 +814,7 @@ export async function getMyPaymentHistory(customerId: string) {
       proofKey: p.proofKey,
       receiptNumber: p.receiptNumber,
       description: p.stageId?.startsWith('design-fee-')
-        ? `Shop Drawing — ${projectMap.get(p.projectId.toString()) || 'Project'}`
+        ? `Design Fee — ${projectMap.get(p.projectId.toString()) || 'Project'}`
         : p.stageId?.startsWith('revision-fee-')
           ? `Revision Fee — ${projectMap.get(p.projectId.toString()) || 'Project'}`
           : projectMap.get(p.projectId.toString()) || 'Project Payment',

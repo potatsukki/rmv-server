@@ -5,14 +5,13 @@ export const createFabricationUpdateSchema = z.object({
   projectId: z.string().min(1),
   projectItemId: z.string().min(1).optional(),
   status: z.nativeEnum(FabricationStatus),
-  // Photos are the proof of each stage; progress notes were removed (QA #9, 2026-12-03).
-  notes: z.string().max(2000).trim().optional(),
-  photoKeys: z.array(z.string().min(1)).min(1, 'Add at least one photo').max(10),
+  notes: z.string().min(1).max(2000).trim(),
+  photoKeys: z.array(z.string().min(1)).max(10).optional(),
 });
 
 export const updateFabricationUpdateSchema = z.object({
   notes: z.string().min(1).max(2000).trim().optional(),
-  photoKeys: z.array(z.string().min(1)).min(1, 'Add at least one photo').max(10).optional(),
+  photoKeys: z.array(z.string().min(1)).max(10).optional(),
 }).refine((d) => d.notes !== undefined || d.photoKeys !== undefined, {
   message: 'At least one field (notes or photoKeys) must be provided',
 });

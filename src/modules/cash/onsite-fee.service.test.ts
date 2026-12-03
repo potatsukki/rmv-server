@@ -219,10 +219,10 @@ describe('collectDesignFeeOnSite', () => {
       appointmentId: 'ocular-1', feeType: 'design_fee', paymentId: 'payment-2', collectionNumber: 'CC-2026-00007', amountCollected: 1000,
     }));
     expect(mocks.notifyUsers).toHaveBeenCalledWith(
-      ['customer-1'], expect.anything(), 'Shop Drawing Payment Received', expect.stringContaining('Collection No. CC-2026-00007'),
+      ['customer-1'], expect.anything(), 'Design Fee Payment Received', expect.stringContaining('Collection No. CC-2026-00007'),
       expect.stringContaining('/payments'), { excludeUserId: 'ocular-staff' },
     );
-    expect(mocks.notifyRoleExcept).toHaveBeenCalledWith(Role.CASHIER, expect.anything(), 'Cash to Receive', expect.stringContaining('shop drawing fee'), '/cash', 'ocular-staff');
+    expect(mocks.notifyRoleExcept).toHaveBeenCalledWith(Role.CASHIER, expect.anything(), 'Cash to Receive', expect.stringContaining('design fee'), '/cash', 'ocular-staff');
 
     mockProject();
     mockOcularStaff('ocular-staff');

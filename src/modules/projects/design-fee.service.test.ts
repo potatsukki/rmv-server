@@ -140,7 +140,7 @@ describe('design fee credit', () => {
   it('waits for review of a historical submitted payment before creating a plan, without claiming or losing its credit', async () => {
     mocks.paymentExists.mockResolvedValueOnce({ _id: 'old-proof' });
     const plan = { totalAmount: 21000, stages: [stage(21000)] };
-    await expect(applyFeeCreditsToNewPlans('project-1', [plan])).rejects.toThrow('previously submitted shop drawing payment');
+    await expect(applyFeeCreditsToNewPlans('project-1', [plan])).rejects.toThrow('previously submitted design fee');
     expect(mocks.projectFindOneAndUpdate).not.toHaveBeenCalled();
     expect(plan.totalAmount).toBe(21000);
   });
@@ -195,12 +195,11 @@ describe('project fee summary', () => {
         { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, amount: 1000 },
         { label: 'Stainless railing', amount: 4000 },
       ] } },
-      { projectItemId: 'i2', version: 1, quotation: { lineItems: [{ label: 'Gate', amount: 2000 }, { label: 'Shop Drawing', amount: 500 }] } },
+      { projectItemId: 'i2', version: 1, quotation: { lineItems: [{ label: 'Gate', amount: 2000 }] } },
     ]);
     const summary = await getProjectFeeSummary('project-1');
     expect(summary).toMatchObject({
-      // The older label and the new "Shop Drawing" row both count (QA #8).
-      costingDesignFee: { amount: 1500 }, projectCost: 7000, designFeeCredit: 0,
+      costingDesignFee: { amount: 1000 }, projectCost: 7000, designFeeCredit: 0,
       designFee: { amount: 0, status: 'not_required' },
       totalAmountDue: 7000, remainingBalance: 7000,
     });

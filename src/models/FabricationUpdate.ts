@@ -6,7 +6,7 @@ export interface IFabricationUpdate extends Document {
   projectId: Types.ObjectId;
   projectItemId?: Types.ObjectId;
   status: FabricationStatus;
-  notes?: string; // Older updates only; new updates post photos (QA #9, 2026-12-03)
+  notes: string; // Required per spec
   photoKeys: string[]; // Optional photos per update
   updatedBy: Types.ObjectId;
   createdAt: Date;
@@ -21,7 +21,7 @@ const fabricationUpdateSchema = new Schema<IFabricationUpdate>(
       enum: Object.values(FabricationStatus),
       required: true,
     },
-    notes: { type: String },
+    notes: { type: String, required: true },
     photoKeys: {
       type: [{ type: String }],
       validate: {
