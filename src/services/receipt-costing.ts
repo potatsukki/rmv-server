@@ -2,6 +2,7 @@ import { Blueprint } from '../models/Blueprint.js';
 import type { IBlueprint } from '../models/Blueprint.js';
 import type { IPaymentPlan } from '../models/Payment.js';
 import { logger } from '../utils/logger.js';
+import { SHOP_DRAWING_ROW_PATTERN } from '../utils/shop-drawing.js';
 
 export interface ReceiptCosting {
   version: number;
@@ -35,7 +36,9 @@ export function buildReceiptCosting(
     const materials = cents(item.materials * item.quantity);
     const labor = cents(item.labor * item.quantity);
     if (Math.abs(materials + labor - cents(item.amount)) > 1) return;
-    rows.push({ label: item.label, quantity: item.quantity, materials: materials / 100, labor: labor / 100, amount: item.amount });
+    // Older quotations call the fixed row "Design Fee (Layout & Blueprint)"; it prints as "Shop Drawing" (QA #8).
+    const label = SHOP_DRAWING_ROW_PATTERN.test(item.label.trim()) ? 'Shop Drawing' : item.label;
+    rows.push({ label, quantity: item.quantity, materials: materials / 100, labor: labor / 100, amount: item.amount });
   }
   if (!items.length && quotation.materials !== undefined && quotation.labor !== undefined) {
     if (![quotation.materials, quotation.labor].every(validMoney)) return;
@@ -61,7 +64,7 @@ export function buildReceiptCosting(
   if (Math.abs(expectedTotal - cents(plan.totalAmount)) > 1) return;
 
   const adjustments: ReceiptCosting['adjustments'] = [];
-  if (designCredit) adjustments.push({ label: 'Design Fee Already Paid (Credit)', amount: -designCredit });
+  if (designCredit) adjustments.push({ label: 'Shop Drawing Already Paid (Credit)', amount: -designCredit });
   if (ocularCredit) adjustments.push({ label: 'Ocular Fee Already Paid (Credit)', amount: -ocularCredit });
   const surcharge = cents(plan.totalAmount) - net;
   if (surcharge > 0) adjustments.push({ label: `Installment Surcharge (${plan.surchargePercent}%)`, amount: surcharge / 100 });

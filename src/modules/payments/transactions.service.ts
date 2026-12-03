@@ -107,7 +107,7 @@ function paymentToRow(payment: any, stageLabels: Map<string, string>): Transacti
   const booking = payment.bookingId && typeof payment.bookingId === 'object' ? payment.bookingId : null;
   const projectTitle = project?.title || 'Project';
   const description = type === 'design_fee'
-    ? `Design Fee — ${projectTitle}`
+    ? `Shop Drawing — ${projectTitle}`
     : type === 'revision_fee'
       ? `Revision Fee — ${projectTitle}`
       : type === 'ocular_fee'
@@ -265,7 +265,7 @@ export async function listTransactions(query: TransactionQuery) {
 
 const TYPE_LABELS: Record<TransactionType, string> = {
   project_payment: 'Project Payment',
-  design_fee: 'Design Fee',
+  design_fee: 'Shop Drawing',
   revision_fee: 'Revision Fee',
   ocular_fee: 'Ocular Fee',
 };

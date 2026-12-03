@@ -624,7 +624,7 @@ export async function sendPaymentDeclinedEmail(
 
 export async function sendFabricationUpdateEmail(
   to: string,
-  data: { projectTitle: string; status: string; notes: string; projectId?: string },
+  data: { projectTitle: string; status: string; notes?: string; projectId?: string },
 ): Promise<void> {
   await sendEmail(to, 'Fabrication Update - RMV Stainless Steel', 'fabrication_update', {
     ...data,

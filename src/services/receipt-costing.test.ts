@@ -19,7 +19,7 @@ describe('receipt costing reconciliation', () => {
       { label: 'Stainless railing', quantity: 1, materials: 20000, labor: 0, amount: 20000 },
       { label: 'Design Fee (Layout & Blueprint)', quantity: 1, materials: 1000, labor: 0, amount: 1000 },
     ] }, { ...plan, baseAmount: 21000, totalAmount: 21000, designFeeCredit: 0 }, 1)!;
-    expect(result.rows.map((row) => [row.label, row.amount])).toEqual([['Stainless railing', 20000], ['Design Fee (Layout & Blueprint)', 1000]]);
+    expect(result.rows.map((row) => [row.label, row.amount])).toEqual([['Stainless railing', 20000], ['Shop Drawing', 1000]]); // the older row label prints as Shop Drawing (QA #8)
     expect(result).toMatchObject({ quotationTotal: 21000, planTotal: 21000, adjustments: [] });
   });
   it('uses extended materials/labor once and deducts discount and fee credit before surcharge', () => {
@@ -29,7 +29,7 @@ describe('receipt costing reconciliation', () => {
       { label: 'Other Fees', amount: 1500 },
     ]);
     expect(result).toMatchObject({ subtotal: 10500, discount: 500, quotationTotal: 10000, planTotal: 9450,
-      adjustments: [{ label: 'Design Fee Already Paid (Credit)', amount: -1000 }, { label: 'Installment Surcharge (5%)', amount: 450 }] });
+      adjustments: [{ label: 'Shop Drawing Already Paid (Credit)', amount: -1000 }, { label: 'Installment Surcharge (5%)', amount: 450 }] });
   });
   it('credits design and ocular fees once, without treating them as new charges', () => {
     const result = buildReceiptCosting(quotation, { ...plan, ocularFeeCredit: 500, totalAmount: 8500 }, 1)!;

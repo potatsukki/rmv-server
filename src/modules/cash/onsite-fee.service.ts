@@ -232,7 +232,7 @@ export async function issueCollectionReceipt(collection: ICashCollection, issuer
   collection.receiptNumber = receiptNumber;
   await collection.save();
 
-  const fee = collection.feeType === 'design_fee' ? 'design fee' : 'ocular fee';
+  const fee = collection.feeType === 'design_fee' ? 'shop drawing fee' : 'ocular fee';
   const link = collection.projectId ? `/projects/${collection.projectId}/payments` : `/appointments/${collection.appointmentId}`;
   await notifyUsers(
     [collection.customerId],
@@ -257,13 +257,13 @@ export async function collectDesignFeeOnSite(
   const project = await Project.findById(projectId).select('salesStaffId customerId ocularAppointmentId title projectNumber');
   if (!project) throw AppError.notFound('Project not found');
   if (!project.ocularAppointmentId) {
-    throw AppError.badRequest('This project has no ocular visit. Record the design fee at the RMV cashier.');
+    throw AppError.badRequest('This project has no ocular visit. Record the shop drawing fee at the RMV cashier.');
   }
   const ocular = await Appointment.findById(project.ocularAppointmentId).select('salesStaffId');
   // The project's sales staff, or the staff who took the (handed-over) ocular visit.
   const allowed = [project.salesStaffId, ocular?.salesStaffId].some((id) => id?.toString() === salesStaffId);
   if (!allowed) {
-    throw AppError.forbidden('Only the sales staff of this project or its ocular visit can record the design fee', ErrorCode.FORBIDDEN);
+    throw AppError.forbidden('Only the sales staff of this project or its ocular visit can record the shop drawing fee', ErrorCode.FORBIDDEN);
   }
 
   const result = await recordDesignFeePayment(
@@ -298,8 +298,8 @@ export async function collectDesignFeeOnSite(
   await notifyUsers(
     [project.customerId],
     NotificationCategory.PAYMENT,
-    'Design Fee Payment Received',
-    `${acknowledgementMessage(collector, amount, `design fee for "${project.title}"`, collectionNumber, now)} The engineer can now start your blueprint.`,
+    'Shop Drawing Payment Received',
+    `${acknowledgementMessage(collector, amount, `shop drawing fee for "${project.title}"`, collectionNumber, now)} The engineer can now start your blueprint.`,
     `/projects/${project._id}/payments`,
     { excludeUserId: salesStaffId },
   );
@@ -307,7 +307,7 @@ export async function collectDesignFeeOnSite(
     Role.CASHIER,
     NotificationCategory.PAYMENT,
     'Cash to Receive',
-    `${collector} collected the ${formatCurrency(amount)} design fee for "${project.title}" in cash (${collectionNumber}). Receive it in Cash Flow to issue the official receipt.`,
+    `${collector} collected the ${formatCurrency(amount)} shop drawing fee for "${project.title}" in cash (${collectionNumber}). Receive it in Cash Flow to issue the official receipt.`,
     '/cash',
     salesStaffId,
   );
