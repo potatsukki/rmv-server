@@ -53,10 +53,9 @@ const s = StyleSheet.create({
   title: { fontSize: 20, fontFamily: 'Helvetica-Bold', marginBottom: 4 },
   meta: { fontSize: 11, marginBottom: 1.5 },
   metaMuted: { fontSize: 8, color: '#555', marginTop: 3 },
-  brand: { alignItems: 'center', width: 190 },
-  logo: { width: 46, height: 46, marginBottom: 3 },
-  brandName: { fontSize: 9, fontFamily: 'Helvetica-Bold', color: '#222' },
-  brandDetail: { fontSize: 7, color: '#555', marginTop: 1 },
+  brand: { alignItems: 'flex-end', width: 190 },
+  // rmv-report-logo.png is 800 x 307 (RMV + "STAINLESS STEEL FABRICATION"); keep that shape.
+  logo: { width: 160, height: 61.4 },
   bar: { backgroundColor: '#d9d9d9', borderWidth: 0.6, borderColor: '#9a9a9a', paddingVertical: 4, marginBottom: 4 },
   barText: { fontSize: 11, fontFamily: 'Helvetica-Bold', textAlign: 'center' },
   groupTitle: { fontSize: 10, fontFamily: 'Helvetica-Bold', textDecoration: 'underline', marginTop: 9, marginBottom: 4 },
@@ -197,8 +196,6 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
           </View>
           <View style={s.brand}>
             {data.logoSrc ? <Image src={data.logoSrc} style={s.logo} /> : null}
-            <Text style={s.brandName}>RMV Stainless Steel Fabrication</Text>
-            <Text style={s.brandDetail}>BIR Village, Novaliches, Quezon City</Text>
           </View>
         </View>
 

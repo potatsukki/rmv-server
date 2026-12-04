@@ -5,7 +5,7 @@ import { logger } from '../utils/logger.js';
 import { RevenueReportDocument, type RevenueReportPdfData } from './revenue-report.document.js';
 
 // Copied next to the build by scripts/copy-static-assets.mjs (src/assets -> dist/assets).
-const LOGO_URL = new URL('../assets/rmv-logo-256.png', import.meta.url);
+const LOGO_URL = new URL('../assets/rmv-report-logo.png', import.meta.url);
 let logoDataUri: Promise<string | null> | undefined;
 
 /** The RMV logo as a data: URI, read once. A missing file only drops the logo from the PDF. */
