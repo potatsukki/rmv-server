@@ -136,6 +136,7 @@ async function applyRecommendedOcularAddress(appointment: any, addressInput: Use
   await assertOcularWindowFree(appointment, {
     travelDurationMinutes: ocularVisitData.travelDurationMinutes,
     distanceKm: ocularVisitData.distanceKm,
+    customerLocation: ocularVisitData.customerLocation,
   });
 
   appointment.latitude = ocularVisitData.latitude;
@@ -2112,7 +2113,9 @@ async function submitReportLocked(
         consultationAppointmentId: String(appt._id),
         existingOcularId: existingOcular?._id ? String(existingOcular._id) : undefined,
         locks,
-        route: pinnedSite ? { travelDurationMinutes: pinnedSite.travelDurationMinutes, distanceKm: pinnedSite.distanceKm } : undefined,
+        route: pinnedSite
+          ? { travelDurationMinutes: pinnedSite.travelDurationMinutes, distanceKm: pinnedSite.distanceKm, customerLocation: pinnedSite.customerLocation }
+          : undefined,
       });
     }
     // Reject sites outside mainland Luzon before the report or ocular appointment is saved.

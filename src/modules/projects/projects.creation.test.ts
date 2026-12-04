@@ -1475,7 +1475,8 @@ describe('scheduleProjectOcular', () => {
     await scheduleProjectOcular('project-1', { ...visit, salesStaffId: otherStaffId } as never, actorId, [Role.SALES_STAFF]);
     expect(mocks.prepareOcularSchedule).toHaveBeenCalledWith(expect.objectContaining({
       salesStaffId: actorId,
-      route: { travelDurationMinutes: 55, distanceKm: 40 },
+      // The site pin goes along, so this ocular can be chained with the staff's other oculars that day.
+      route: { travelDurationMinutes: 55, distanceKm: 40, customerLocation: siteData.customerLocation },
     }));
     expect(mocks.auditCreate).toHaveBeenCalledWith(expect.objectContaining({
       action: AuditAction.PROJECT_UPDATED,

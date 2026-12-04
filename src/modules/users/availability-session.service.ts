@@ -22,6 +22,7 @@ import {
   slotsOverlap,
   type OcularRoute,
 } from '../scheduling/travel-time.js';
+import { siteLegsFor } from '../scheduling/site-legs.js';
 
 export const INTERNAL_AVAILABILITY_ROLES: Role[] = [
   Role.APPOINTMENT_AGENT,
@@ -63,7 +64,8 @@ export const SALES_ACTIVE_ASSIGNMENT_STATUSES: AppointmentStatus[] = [
  * this type at this slot, if any (see appointmentsConflict). Cancelled, no-show and finished
  * consultations don't count; a finished ocular visit counts until the trip back ends (holdsStaffTime).
  * A same-time clash is reported before an ocular travel-time one.
- * For a new ocular visit, pass its route (travel minutes, km) so only its busy time counts.
+ * For a new ocular visit, pass its route (travel minutes, km) so only its busy time counts, and its
+ * site pin (customerLocation) so it can be chained with the staff's other oculars that day.
  */
 export async function findActiveSalesAssignment(
   salesStaffId: string,
@@ -80,13 +82,15 @@ export async function findActiveSalesAssignment(
   };
   if (excludeAppointmentId) filter._id = { $ne: excludeAppointmentId };
   const sameDay = (await Appointment.find(filter)
-    .select('appointmentNumber date slotCode type status travelDurationMinutes distanceKm')
+    .select('appointmentNumber date slotCode type status travelDurationMinutes distanceKm customerLocation')
     .lean())
     .filter((appointment) => holdsStaffTime(appointment));
   const incoming = { type: appointmentType, slotCode, ...route };
-  return sameDay.find((appointment) => slotsOverlap(appointment.slotCode, slotCode))
-    ?? sameDay.find((appointment) => appointmentsConflict(incoming, appointment))
-    ?? null;
+  const sameTime = sameDay.find((appointment) => slotsOverlap(appointment.slotCode, slotCode));
+  if (sameTime) return sameTime;
+  // Two oculars may be chained: straight from the earlier site to the later one (directChainFits).
+  const siteLegs = await siteLegsFor([incoming], sameDay);
+  return sameDay.find((appointment) => appointmentsConflict(incoming, appointment, siteLegs)) ?? null;
 }
 
 function formatAppointmentDay(dateStr: string) {

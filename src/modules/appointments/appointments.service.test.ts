@@ -142,9 +142,11 @@ vi.mock('../visit-reports/visit-reports.service.js', () => ({
   autoCreateDraft: mockAutoCreateDraft,
 }));
 
+const mockComputeSiteLeg = vi.hoisted(() => vi.fn());
 vi.mock('../maps/maps.service.js', () => ({
   computeOcularFee: vi.fn(),
   reverseGeocode: vi.fn(),
+  computeSiteLeg: mockComputeSiteLeg,
 }));
 
 vi.mock('../../services/paymongo.service.js', () => ({
@@ -155,6 +157,7 @@ vi.mock('../../services/paymongo.service.js', () => ({
 vi.mock('../../utils/logger.js', () => ({
   logger: {
     info: vi.fn(),
+    warn: vi.fn(),
     error: vi.fn(),
   },
 }));
@@ -802,6 +805,40 @@ describe('sales staff availability per time slot', () => {
     expect(mockAppointmentFind).toHaveBeenCalledTimes(1);
     expect(mockSalesAvailabilityFind).toHaveBeenCalledTimes(1);
     expect(mockBlockedSlotFind).toHaveBeenCalledTimes(1);
+  });
+
+  it('chains two oculars of one staff member (QA Dec 7): the drive between the sites decides 1 PM', async () => {
+    twoAvailableStaff();
+    vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    const siteA = { lat: 14.55, lng: 121.02 };
+    const siteB = { lat: 14.6, lng: 121.08 };
+    // Bugoy's 10 AM ocular: ~1 hr / 25.8 km from the shop, busy 7:45 AM–1:30 PM via the shop.
+    mockAppointmentFind.mockImplementation(() => selectLeanResult([{
+      appointmentNumber: 'APT-20261207-0001', salesStaffId: 'sales-a', date: '2026-12-07', slotCode: '10:00',
+      type: AppointmentType.OCULAR, status: AppointmentStatus.CONFIRMED, travelDurationMinutes: 48, distanceKm: 25.8, customerLocation: siteA,
+    }]));
+    const query = { date: '2026-12-07', type: AppointmentType.OCULAR, salesStaffId: 'sales-a', travelMinutes: 48, distanceKm: 25.8 };
+    const open = async (extra: Record<string, unknown> = {}) => (await getAvailableSlots({ ...query, ...extra } as never))
+      .slots.filter((slot) => slot.available).map((slot) => slot.slotCode);
+
+    // No site pin sent (older web): back to the shop between them, only 4 PM.
+    expect(await open()).toEqual(['16:00']);
+    expect(mockComputeSiteLeg).not.toHaveBeenCalled();
+
+    // Site B 20 min from site A: 11:30 + 30 min drive + 1 hr traffic = 1:00 PM.
+    mockComputeSiteLeg.mockResolvedValue({ travelMinutes: 20, distanceKm: 9 });
+    expect(await open({ siteLat: '14.6', siteLng: '121.08' })).toEqual(['13:00', '14:00', '15:00', '16:00']);
+    expect(mockComputeSiteLeg).toHaveBeenCalledWith(siteA, siteB);
+
+    // Site B 45 min away: arrives 1:30 PM, so 1 PM stays closed with the same reason as before.
+    mockComputeSiteLeg.mockResolvedValue({ travelMinutes: 45, distanceKm: 22 });
+    const far = await getAvailableSlots({ ...query, siteLat: 14.6, siteLng: 121.08 } as never);
+    expect(far.slots.filter((slot) => slot.available).map((slot) => slot.slotCode)).toEqual(['14:00', '15:00', '16:00']);
+    expect(far.slots.find((slot) => slot.slotCode === '13:00')?.staffBusy).toMatchObject({ busyUntil: '1:30 PM', needsFrom: '10:45 AM' });
+
+    // The route lookup fails: the safer "back to the shop" rule.
+    mockComputeSiteLeg.mockRejectedValue(new Error('ORS down'));
+    expect(await open({ siteLat: 14.6, siteLng: 121.08 })).toEqual(['16:00']);
   });
 
   it('batches a month while matching the daily ocular result and keeping customer, blocked and leave days', async () => {

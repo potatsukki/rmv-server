@@ -480,15 +480,20 @@ export async function listByRole(
   const dateStr = assignmentContext.date;
   const slotCode = assignmentContext.slotCode as SlotCode;
   const targetAppointment = assignmentContext.appointmentId
-    ? await Appointment.findById(assignmentContext.appointmentId).select('type travelDurationMinutes distanceKm').lean()
+    ? await Appointment.findById(assignmentContext.appointmentId).select('type travelDurationMinutes distanceKm customerLocation').lean()
     : null;
   // The appointment being assigned says what it is; a new ocular visit has no appointment yet.
   const appointmentType = (targetAppointment?.type as AppointmentType | undefined) ?? assignmentContext.appointmentType;
   // An ocular visit's route (its own, else the pinned site the caller sent) limits its busy time.
   const route = appointmentType !== AppointmentType.OCULAR
     ? undefined
-    : ocularRouteFromQuery(targetAppointment?.travelDurationMinutes, targetAppointment?.distanceKm)
-      ?? ocularRouteFromQuery(assignmentContext.travelMinutes, assignmentContext.distanceKm);
+    : ocularRouteFromQuery(
+      targetAppointment?.travelDurationMinutes,
+      targetAppointment?.distanceKm,
+      targetAppointment?.customerLocation?.lat,
+      targetAppointment?.customerLocation?.lng,
+    )
+      ?? ocularRouteFromQuery(assignmentContext.travelMinutes, assignmentContext.distanceKm, assignmentContext.siteLat, assignmentContext.siteLng);
   const salesUsers = withSummaries as Array<{
     _id: string | Types.ObjectId;
     availabilityStatus?: StaffAvailabilityStatus;

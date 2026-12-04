@@ -829,7 +829,9 @@ async function createProjectLocked(
       consultationDate: appointment?.type === AppointmentType.OFFICE ? appointment.date : undefined,
       locks,
       lockedBy: actorId,
-      route: ocularSite ? { travelDurationMinutes: ocularSite.travelDurationMinutes, distanceKm: ocularSite.distanceKm } : undefined,
+      route: ocularSite
+      ? { travelDurationMinutes: ocularSite.travelDurationMinutes, distanceKm: ocularSite.distanceKm, customerLocation: ocularSite.customerLocation }
+      : undefined,
     })
     : appointment?.salesStaffId || actorId;
   const ocularFeePending = Boolean(ocularSite && !ocularSite.ocularFeeBreakdown.isWithinNCR && ocularSite.ocularFee > 0);
@@ -1163,7 +1165,9 @@ async function scheduleProjectOcularLocked(
     consultationDate: sourceAppointment?.date,
     locks,
     lockedBy: actorId,
-    route: ocularSite ? { travelDurationMinutes: ocularSite.travelDurationMinutes, distanceKm: ocularSite.distanceKm } : undefined,
+    route: ocularSite
+      ? { travelDurationMinutes: ocularSite.travelDurationMinutes, distanceKm: ocularSite.distanceKm, customerLocation: ocularSite.customerLocation }
+      : undefined,
   });
   const ocularFeePending = Boolean(ocularSite && !ocularSite.ocularFeeBreakdown.isWithinNCR && ocularSite.ocularFee > 0);
   if (ocularSite?.formattedAddress) project.siteAddress = ocularSite.formattedAddress;
