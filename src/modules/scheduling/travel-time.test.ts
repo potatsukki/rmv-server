@@ -1,7 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { SLOT_CODES } from '../../utils/constants.js';
 import { AppointmentType } from '../../utils/constants.js';
-import { byBusyStart, describeOcularSchedule, describeOcularSchedulesBySlot, staffBusyReason } from './travel-time.js';
+import {
+  appointmentsConflict,
+  byBusyStart,
+  describeOcularSchedule,
+  describeOcularSchedulesBySlot,
+  directChainFits,
+  ocularRouteFromQuery,
+  siteLegKey,
+  siteLegsNeeded,
+  staffBusyReason,
+  type LatLng,
+  type ScheduledVisit,
+  type SiteLeg,
+  type SiteLegLookup,
+} from './travel-time.js';
 
 describe('describeOcularSchedule (the schedule every screen shows)', () => {
   it('the QA site, 48 min / 41 km at 10:00: prep 7:45, leave 8:00, measure 10:00–11:30, back 1:30 PM', () => {
@@ -89,5 +103,98 @@ describe('staffBusyReason (why one staff member cannot take a time)', () => {
     const office = { type: AppointmentType.OFFICE, slotCode: '09:00' };
     const noPin = { type: AppointmentType.OCULAR, slotCode: '15:00' };
     expect(byBusyStart([office, ocularA, noPin])).toEqual([noPin, ocularA, office]);
+  });
+});
+
+describe('site-to-site chaining (QA Dec 7: 1 PM closed after a 10 AM ocular, user decision 2026-12-04)', () => {
+  const siteA: LatLng = { lat: 14.55, lng: 121.02 };
+  const siteB: LatLng = { lat: 14.6, lng: 121.08 };
+  const siteC: LatLng = { lat: 14.7, lng: 121.1 };
+  // The QA route: ~1 hr drive / 25.8 km from the shop, so 7:45 AM–1:30 PM at 10:00.
+  const ocular = (slotCode: string, customerLocation?: LatLng): ScheduledVisit => ({
+    type: AppointmentType.OCULAR, slotCode, travelDurationMinutes: 48, distanceKm: 25.8, customerLocation,
+  });
+  const office = (slotCode: string): ScheduledVisit => ({ type: AppointmentType.OFFICE, slotCode });
+  const legs = (entries: Array<[LatLng, LatLng, SiteLeg]>): SiteLegLookup => {
+    const map = new Map(entries.map(([from, to, leg]) => [siteLegKey(from, to), leg]));
+    return (from, to) => map.get(siteLegKey(from, to));
+  };
+  const bugoy10 = ocular('10:00', siteA);
+  const slotsFree = (siteLegs: SiteLegLookup | undefined, site = siteB) => SLOT_CODES
+    .filter((slotCode) => !appointmentsConflict(ocular(slotCode, site), bugoy10, siteLegs));
+
+  it('without the drive between the sites it stays "back to the shop": only 4 PM, as in the QA screenshot', () => {
+    expect(slotsFree(undefined)).toEqual(['16:00']);
+    expect(slotsFree(legs([]))).toEqual(['16:00']);
+  });
+
+  it('site B 20 min from site A: done 11:30 + 30 min drive + 1 hr traffic = 1:00 PM, so 1 PM opens', () => {
+    const siteLegs = legs([[siteA, siteB, { travelMinutes: 20, distanceKm: 9 }]]);
+    expect(directChainFits(bugoy10, ocular('13:00', siteB), siteLegs)).toBe(true);
+    expect(slotsFree(siteLegs)).toEqual(['13:00', '14:00', '15:00', '16:00']);
+  });
+
+  it('site B 45 min from site A: arrives 1:30 PM, so 1 PM stays closed and 2 PM opens', () => {
+    const siteLegs = legs([[siteA, siteB, { travelMinutes: 45, distanceKm: 22 }]]);
+    expect(slotsFree(siteLegs)).toEqual(['14:00', '15:00', '16:00']);
+  });
+
+  it('sites 4 km or less apart get no traffic allowance: 11:30 + 30 min = 12:00, 1 PM opens', () => {
+    const siteLegs = legs([[siteA, siteB, { travelMinutes: 10, distanceKm: 3 }]]);
+    expect(directChainFits(bugoy10, ocular('13:00', siteB), siteLegs)).toBe(true);
+    // 11 AM is still taken: the staff is on site A until 11:30.
+    expect(slotsFree(siteLegs)).toEqual(['13:00', '14:00', '15:00', '16:00']);
+  });
+
+  it('works when the new ocular is the earlier one (new 9 AM site B, then the 1 PM site A)', () => {
+    const existing1pm = ocular('13:00', siteA);
+    const siteLegs = legs([[siteB, siteA, { travelMinutes: 20, distanceKm: 9 }]]);
+    // 9:00 + 1.5 hr = 10:30 + 1.5 hr drive = 12:00 ≤ 1 PM.
+    expect(appointmentsConflict(ocular('09:00', siteB), existing1pm, siteLegs)).toBe(false);
+    expect(appointmentsConflict(existing1pm, ocular('09:00', siteB), siteLegs)).toBe(false);
+    // Only the drive from the earlier site to the later one counts.
+    expect(appointmentsConflict(ocular('09:00', siteB), existing1pm, legs([[siteA, siteB, { travelMinutes: 20, distanceKm: 9 }]]))).toBe(true);
+  });
+
+  it('three oculars in a day chain one after another (10 AM A → 1 PM B → 4 PM C)', () => {
+    const siteLegs = legs([
+      [siteA, siteB, { travelMinutes: 20, distanceKm: 9 }],
+      [siteB, siteC, { travelMinutes: 20, distanceKm: 9 }],
+      [siteA, siteC, { travelMinutes: 40, distanceKm: 20 }],
+    ]);
+    const visitB = ocular('13:00', siteB);
+    const visitC = ocular('16:00', siteC);
+    expect(appointmentsConflict(visitB, bugoy10, siteLegs)).toBe(false);
+    expect(appointmentsConflict(visitC, visitB, siteLegs)).toBe(false);
+    expect(appointmentsConflict(visitC, bugoy10, siteLegs)).toBe(false);
+  });
+
+  it('needs both site pins and both routes; otherwise the shop rule stays', () => {
+    const siteLegs = legs([[siteA, siteB, { travelMinutes: 20, distanceKm: 9 }]]);
+    expect(appointmentsConflict(ocular('13:00'), bugoy10, siteLegs)).toBe(true);
+    expect(appointmentsConflict(ocular('13:00', siteB), ocular('10:00'), siteLegs)).toBe(true);
+    const noRoute: ScheduledVisit = { type: AppointmentType.OCULAR, slotCode: '13:00', customerLocation: siteB };
+    expect(appointmentsConflict(noRoute, bugoy10, siteLegs)).toBe(true);
+  });
+
+  it('office consultations are unchanged: 1 PM office is still taken (back at the shop 1:30 PM), 2 PM is free', () => {
+    const siteLegs = legs([[siteA, siteB, { travelMinutes: 20, distanceKm: 9 }]]);
+    expect(appointmentsConflict(office('13:00'), bugoy10, siteLegs)).toBe(true);
+    expect(appointmentsConflict(office('14:00'), bugoy10, siteLegs)).toBe(false);
+  });
+
+  it('siteLegsNeeded asks only for drives that could open a time (earlier site → later site, gap ≥ 1.5 hr)', () => {
+    const pairs = siteLegsNeeded(SLOT_CODES.map((slotCode) => ocular(slotCode, siteB)), [bugoy10, office('15:00')]);
+    // 9 AM/11 AM are too close to 10 AM (on site until 11:30); 4 PM does not clash at all.
+    expect(pairs).toEqual([{ from: siteA, to: siteB }]);
+    expect(siteLegsNeeded([ocular('13:00')], [bugoy10])).toEqual([]);
+  });
+
+  it('ocularRouteFromQuery reads the site pin (siteLat/siteLng) as raw query strings', () => {
+    expect(ocularRouteFromQuery('48', '25.8', '14.55', '121.02')).toEqual({
+      travelDurationMinutes: 48, distanceKm: 25.8, customerLocation: { lat: 14.55, lng: 121.02 },
+    });
+    expect(ocularRouteFromQuery('48', '25.8')).toEqual({ travelDurationMinutes: 48, distanceKm: 25.8 });
+    expect(ocularRouteFromQuery('48', '25.8', '', '121.02')).toEqual({ travelDurationMinutes: 48, distanceKm: 25.8 });
   });
 });

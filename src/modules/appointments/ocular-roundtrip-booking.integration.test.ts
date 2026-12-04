@@ -10,13 +10,20 @@ vi.mock('../notifications/socket.service.js', async (importOriginal) => stubAll(
 vi.mock('../notifications/email.service.js', async (importOriginal) => stubAll(await importOriginal()));
 vi.mock('../../services/paymongo.service.js', async (importOriginal) => stubAll(await importOriginal()));
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+// Drives between two ocular sites (route service) are given by each test; nothing reaches the internet.
+const mockComputeSiteLeg = vi.hoisted(() => vi.fn());
+vi.mock('../maps/maps.service.js', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  computeSiteLeg: mockComputeSiteLeg,
+}));
 
 import { Appointment, BlockedSlot, SalesAvailability, SlotLock, User } from '../../models/index.js';
 import { AppointmentStatus, AppointmentType, Role, ServiceType, SLOT_CODES, type SlotCode } from '../../utils/constants.js';
-import { describeOcularSchedule } from '../scheduling/travel-time.js';
+import { describeOcularSchedule, siteLegKey, type LatLng } from '../scheduling/travel-time.js';
 import {
-  agentCreateAppointment, getAvailableDays, getAvailableSlots, prepareProjectOcularSchedule, reassignAppointmentSales, requestAppointment,
+  agentCreateAppointment, assertOcularWindowFree, getAvailableDays, getAvailableSlots, prepareProjectOcularSchedule, reassignAppointmentSales, requestAppointment,
 } from './appointments.service.js';
+import { withSalesDayLocks } from './sales-day-lock.js';
 
 // A dedicated opt-in variable keeps this fixture separate from other integration suites.
 const uri = process.env.RMV_OCULAR_WINDOW_TEST_URI;
@@ -46,6 +53,8 @@ describe.runIf(Boolean(uri))('ocular round trip vs other bookings (guarded real 
   });
   beforeEach(async () => {
     vi.setSystemTime(new Date('2026-12-02T10:00:00+08:00'));
+    mockComputeSiteLeg.mockReset();
+    mockComputeSiteLeg.mockRejectedValue(new Error('no route in this test'));
     await database.clearCollections();
     staff = await user('staff@example.test', Role.SALES_STAFF);
     agent = await user('agent@example.test', Role.APPOINTMENT_AGENT);
@@ -168,5 +177,110 @@ describe.runIf(Boolean(uri))('ocular round trip vs other bookings (guarded real 
     const slots = await getAvailableSlots({ date: DATE, type: AppointmentType.OFFICE, salesStaffId: staff });
     expect(slots.slots.filter((slot) => slot.available).map((slot) => slot.slotCode)).toEqual(['13:00', '14:00', '15:00', '16:00']);
     await expect(requestAppointment(office('11:00'), otherCustomer, [Role.CUSTOMER])).rejects.toMatchObject({ code: 'SLOT_LOCKED' });
+  });
+
+  // QA 2026-12-04 (Bugoy Sorrento, Dec 7): a 10 AM ocular ~1 hr / 25.8 km away left only 4 PM, because the
+  // staff had to return to the shop first. User decision: go straight from one site to the next.
+  describe('site-to-site chaining of two oculars (QA 2026-12-04)', () => {
+    const siteA: LatLng = { lat: 14.55, lng: 121.02 };
+    const near: LatLng = { lat: 14.6, lng: 121.08 };
+    const far: LatLng = { lat: 14.72, lng: 121.15 };
+    const shopRoute = { travelDurationMinutes: 48, distanceKm: 25.8 };
+    const drives = new Map([
+      [siteLegKey(siteA, near), { travelMinutes: 20, distanceKm: 9 }],
+      [siteLegKey(siteA, far), { travelMinutes: 45, distanceKm: 22 }],
+      [siteLegKey(far, near), { travelMinutes: 45, distanceKm: 22 }],
+    ]);
+    let projectCustomer: string;
+
+    beforeEach(async () => {
+      await Appointment.updateOne({ type: AppointmentType.OCULAR }, { ...shopRoute, customerLocation: siteA });
+      projectCustomer = await user('project@example.test', Role.CUSTOMER);
+      mockComputeSiteLeg.mockImplementation(async (from: LatLng, to: LatLng) => {
+        const leg = drives.get(siteLegKey(from, to));
+        if (!leg) throw new Error('no route');
+        return leg;
+      });
+    });
+
+    const offered = async (site: LatLng) => (await getAvailableSlots({
+      date: DATE, type: AppointmentType.OCULAR, salesStaffId: staff, travelMinutes: 48, distanceKm: 25.8, siteLat: site.lat, siteLng: site.lng,
+    })).slots.filter((slot) => slot.available).map((slot) => slot.slotCode);
+    const accepted = async (site: LatLng) => {
+      const slots: string[] = [];
+      for (const slotCode of SLOT_CODES) {
+        try {
+          await prepareProjectOcularSchedule({
+            customerId: projectCustomer, date: DATE, slotCode, salesStaffId: staff, route: { ...shopRoute, customerLocation: site },
+          });
+          slots.push(slotCode);
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'SLOT_LOCKED' });
+        }
+      }
+      return slots;
+    };
+
+    it('opens 1 PM for a site 20 min from the 10 AM site, and saving accepts exactly what is offered', async () => {
+      expect(await offered(near)).toEqual(['13:00', '14:00', '15:00', '16:00']);
+      expect(await accepted(near)).toEqual(['13:00', '14:00', '15:00', '16:00']);
+      const month = await getAvailableDays(
+        { type: AppointmentType.OCULAR, salesStaffId: staff, travelMinutes: 48, distanceKm: 25.8, siteLat: near.lat, siteLng: near.lng, month: '2026-12' },
+        { id: staff, roles: [Role.SALES_STAFF] },
+      );
+      expect(month.days.find((day) => day.date === DATE)).toMatchObject({ status: 'partial', available: 4 });
+    });
+
+    it('keeps 1 PM closed for a site 45 min away (arrives 1:30 PM) and opens 2 PM; saving agrees', async () => {
+      expect(await offered(far)).toEqual(['14:00', '15:00', '16:00']);
+      expect(await accepted(far)).toEqual(['14:00', '15:00', '16:00']);
+    });
+
+    it('falls back to the shop rule without a site pin or when the route lookup fails', async () => {
+      const noPin = await getAvailableSlots({ date: DATE, type: AppointmentType.OCULAR, salesStaffId: staff, travelMinutes: 48, distanceKm: 25.8 });
+      expect(noPin.slots.filter((slot) => slot.available).map((slot) => slot.slotCode)).toEqual(['16:00']);
+      mockComputeSiteLeg.mockRejectedValue(new Error('route service down'));
+      expect(await offered(near)).toEqual(['16:00']);
+      expect(await accepted(near)).toEqual(['16:00']);
+    });
+
+    it('still keeps a 1 PM office consultation from this staff (back at the shop 1:30 PM)', async () => {
+      const slots = await getAvailableSlots({ date: DATE, type: AppointmentType.OFFICE, salesStaffId: staff });
+      expect(slots.slots.filter((slot) => slot.available).map((slot) => slot.slotCode)).toEqual(['14:00', '15:00', '16:00']);
+    });
+
+    it('two projects saving the 1 PM chain at once: only one is saved', async () => {
+      const otherProjectCustomer = await user('project-2@example.test', Role.CUSTOMER);
+      const save = (customerId: string) => withSalesDayLocks(async (locks) => {
+        await prepareProjectOcularSchedule({
+          customerId, date: DATE, slotCode: '13:00', salesStaffId: staff, locks, lockedBy: customerId, route: { ...shopRoute, customerLocation: near },
+        });
+        await Appointment.create({
+          customerId, bookedBy: staff, salesStaffId: staff, date: DATE, type: AppointmentType.OCULAR, slotCode: '13:00',
+          status: AppointmentStatus.CONFIRMED, ...shopRoute, customerLocation: near,
+        });
+      });
+      const results = await Promise.allSettled([save(projectCustomer), save(otherProjectCustomer)]);
+      expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+      expect(await Appointment.countDocuments({ type: AppointmentType.OCULAR, slotCode: '13:00' })).toBe(1);
+    });
+
+    it('rejects a farther pin on the 10 AM ocular that would break the 1 PM chain', async () => {
+      await Appointment.create({
+        customerId: projectCustomer, bookedBy: staff, salesStaffId: staff, date: DATE, type: AppointmentType.OCULAR, slotCode: '13:00',
+        status: AppointmentStatus.CONFIRMED, ...shopRoute, customerLocation: near,
+      });
+      const tenAm = await Appointment.findOne({ type: AppointmentType.OCULAR, slotCode: '10:00' }).lean();
+      // From the far pin: 11:30 + 45 min drive (1 hr) + 1 hr traffic = 1:30 PM, after the 1 PM visit.
+      await expect(assertOcularWindowFree(
+        { _id: tenAm!._id, type: tenAm!.type, salesStaffId: tenAm!.salesStaffId, date: DATE, slotCode: '10:00' },
+        { ...shopRoute, customerLocation: far },
+      )).rejects.toMatchObject({ code: 'SLOT_LOCKED' });
+      // The original pin still fits.
+      await expect(assertOcularWindowFree(
+        { _id: tenAm!._id, type: tenAm!.type, salesStaffId: tenAm!.salesStaffId, date: DATE, slotCode: '10:00' },
+        { ...shopRoute, customerLocation: siteA },
+      )).resolves.toBeUndefined();
+    });
   });
 });

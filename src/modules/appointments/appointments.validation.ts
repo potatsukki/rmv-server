@@ -128,6 +128,9 @@ export const availableSlotsQuerySchema = z.object({
   /** Ocular only: the pinned site's one-way drive (minutes) and route km, so only its busy time counts. */
   travelMinutes: z.coerce.number().int().min(0).max(600).optional(),
   distanceKm: z.coerce.number().min(0).max(1000).optional(),
+  /** Ocular only: the pinned site, so it can be chained with the staff's other oculars that day. */
+  siteLat: z.coerce.number().min(-90).max(90).optional(),
+  siteLng: z.coerce.number().min(-180).max(180).optional(),
 });
 
 /** Staff: every day of a month, summarised from the same availability as /slots. */

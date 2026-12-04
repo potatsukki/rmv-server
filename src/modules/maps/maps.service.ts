@@ -322,6 +322,16 @@ export async function computeRoute(customerLocation: LatLng) {
   };
 }
 
+/**
+ * The drive from one ocular site to another (same route service and cache as the shop route), so
+ * a sales staff member with two oculars on one day can go straight from one site to the next.
+ */
+export async function computeSiteLeg(from: LatLng, to: LatLng): Promise<{ travelMinutes: number; distanceKm: number }> {
+  if (hashCoords(from.lat, from.lng) === hashCoords(to.lat, to.lng)) return { travelMinutes: 0, distanceKm: 0 };
+  const route = await computeRouteWithOrigin(from, to);
+  return { travelMinutes: route.durationMinutes, distanceKm: Number(route.distanceKm.toFixed(2)) };
+}
+
 function assertPhilippinesLocation(customerLocation: LatLng) {
   if (customerLocation.lat < 4.5 || customerLocation.lat > 21.5 || customerLocation.lng < 116.0 || customerLocation.lng > 127.0) {
     throw AppError.badRequest('Location must be within the Philippines');

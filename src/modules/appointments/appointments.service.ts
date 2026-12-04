@@ -43,7 +43,8 @@ import {
 import { synchronizeConsultationAttendanceByTime } from './consultation-attendance-automation.js';
 import { acquireCustomerScheduleLock, acquireSalesDayLock, withSalesDayLocks, type SalesDayLocks } from './sales-day-lock.js';
 import { assertCustomerScheduleFree, getCustomerBookedSlots, CUSTOMER_TIME_FREEING_STATUSES, type CustomerSlotBooking } from './customer-schedule-conflict.js';
-import { byBusyStart, slotsOverlap, staffBusyLabels, staffBusyReason } from '../scheduling/travel-time.js';
+import { byBusyStart, slotsOverlap, staffBusyLabels, staffBusyReason, type ScheduledVisit, type SiteLegLookup } from '../scheduling/travel-time.js';
+import { siteLegsFor } from '../scheduling/site-legs.js';
 import type {
   RequestAppointmentInput,
   AgentCreateAppointmentInput,
@@ -613,10 +614,22 @@ async function assertNotHoliday(dateStr: string): Promise<void> {
   }
 }
 
-/** The route an ocular appointment was saved with, so a move or assignment checks its real busy time. */
-function ocularRouteOf(appointment: { type?: string; travelDurationMinutes?: number | null; distanceKm?: number | null }): OcularRoute | undefined {
+/**
+ * The route an ocular appointment was saved with, so a move or assignment checks its real busy
+ * time; its site pin lets it be chained with the staff's other oculars that day.
+ */
+function ocularRouteOf(appointment: {
+  type?: string;
+  travelDurationMinutes?: number | null;
+  distanceKm?: number | null;
+  customerLocation?: OcularRoute['customerLocation'];
+}): OcularRoute | undefined {
   if (appointment.type !== AppointmentType.OCULAR) return undefined;
-  return { travelDurationMinutes: appointment.travelDurationMinutes, distanceKm: appointment.distanceKm };
+  return {
+    travelDurationMinutes: appointment.travelDurationMinutes,
+    distanceKm: appointment.distanceKm,
+    customerLocation: appointment.customerLocation,
+  };
 }
 
 /**
@@ -643,7 +656,27 @@ async function getSlotAvailability(
   route?: OcularRoute,
 ) {
   const snapshot = await loadSlotAvailability([dateStr], appointmentId);
-  return slotCapacity(snapshot, dateStr, slotCode, type, undefined, route);
+  const siteLegs = await siteLegsForDates(snapshot, [dateStr], [{ type, slotCode, ...route }]);
+  return slotCapacity(snapshot, dateStr, slotCode, type, undefined, route, siteLegs);
+}
+
+/**
+ * The drives between ocular sites the chain checks of these incoming visits need (directChainFits),
+ * against the assigned appointments on these dates (only one staff member's with onlySalesStaffId).
+ */
+async function siteLegsForDates(
+  snapshot: Awaited<ReturnType<typeof loadSlotAvailability>>,
+  dates: string[],
+  incoming: ScheduledVisit[],
+  onlySalesStaffId?: string,
+): Promise<SiteLegLookup | undefined> {
+  if (!incoming.some((visit) => visit.type === AppointmentType.OCULAR && visit.customerLocation)) return undefined;
+  const others = dates.flatMap((date) => (snapshot.appointmentsByDate.get(date) ?? []).filter((appointment) =>
+    appointment.type === AppointmentType.OCULAR
+    && appointment.salesStaffId
+    && (!onlySalesStaffId || appointment.salesStaffId.toString() === onlySalesStaffId)
+    && holdsStaffTime(appointment)));
+  return others.length ? siteLegsFor(incoming, others) : undefined;
 }
 
 /**
@@ -687,7 +720,7 @@ async function loadSlotAvailability(dates: string[], appointmentId?: string) {
       date: dateFilter,
       status: { $nin: SALES_SLOT_FREEING_STATUSES },
       ...(appointmentId ? { _id: { $ne: appointmentId } } : {}),
-    }).select('appointmentNumber salesStaffId customerId date status slotCode type travelDurationMinutes distanceKm').lean() : [],
+    }).select('appointmentNumber salesStaffId customerId date status slotCode type travelDurationMinutes distanceKm customerLocation').lean() : [],
   ]);
   const appointmentsByDate = new Map<string, typeof appointments>();
   for (const appointment of appointments) {
@@ -707,6 +740,8 @@ function slotCapacity(
   type: string,
   onlySalesStaffId?: string,
   route?: OcularRoute,
+  /** Drives between ocular sites, so an assigned staff member's two oculars can be chained. */
+  siteLegs?: SiteLegLookup,
 ) {
   const unavailableIds = new Set(snapshot.unavailable
     .filter((entry) => entry.unavailableDates?.includes(dateStr))
@@ -719,12 +754,14 @@ function slotCapacity(
   // from preparing at the shop until getting back (prep + travel + traffic allowance + 1.5 hr on
   // site), or the whole day when it has no route yet. Cancelled, no-show and finished consultations
   // free their time; a finished ocular visit keeps it until the trip back ends (holdsStaffTime).
+  // Two oculars of one staff member can be chained, straight from the earlier site to the later
+  // one (directChainFits); an unassigned request has no staff yet, so it never chains.
   // Unassigned requests that clash will need staff of their own, so they use some up too.
   const sameDayAppointments = (snapshot.appointmentsByDate.get(dateStr) ?? [])
     .filter((appointment) => holdsStaffTime(appointment));
   const incoming = { type, slotCode, ...route };
   const scheduledAppointments = sameDayAppointments
-    .filter((appointment) => appointmentsConflict(incoming, appointment));
+    .filter((appointment) => appointmentsConflict(incoming, appointment, appointment.salesStaffId ? siteLegs : undefined));
   const assignedStaffIds = new Set(
     scheduledAppointments
       .map((appointment) => appointment.salesStaffId?.toString())
@@ -972,7 +1009,7 @@ export async function getAvailableSlots(
   // A new ocular visit with a pinned site only needs its busy time free (travel there and back,
   // traffic allowance, 1.5 hr on site); without a route it needs the whole day.
   const route = type === AppointmentType.OCULAR
-    ? ocularRouteFromQuery(query.travelMinutes, query.distanceKm)
+    ? ocularRouteFromQuery(query.travelMinutes, query.distanceKm, query.siteLat, query.siteLng)
     : undefined;
 
   // A sales staff member is free in every slot whose busy time doesn't overlap one of their
@@ -984,6 +1021,10 @@ export async function getAvailableSlots(
     BlockedSlot.find({ date, type }).select('slotCode').lean(),
   ]);
   const blockedCodes = new Set(blockedSlots.map((slot) => slot.slotCode));
+  // Drives between the new site and the oculars already on this date (chaining).
+  const siteLegs = route
+    ? await siteLegsForDates(snapshot, [date], SLOT_CODES.map((slotCode) => ({ type, slotCode, ...route })))
+    : undefined;
   // With salesStaffId (staff only), that staff member's own schedules on this date, so the
   // Schedule Ocular dialog can show why a time is taken. Numbers and times only, no customer.
   const staffSchedule = salesStaffId
@@ -1008,7 +1049,7 @@ export async function getAvailableSlots(
       return { slotCode, time, available: false, remaining: 0, blocked: false };
     }
     const blocked = blockedCodes.has(slotCode);
-    const capacity = blocked ? undefined : slotCapacity(snapshot, date, slotCode, type, salesStaffId, route);
+    const capacity = blocked ? undefined : slotCapacity(snapshot, date, slotCode, type, salesStaffId, route, siteLegs);
     const available = Boolean(capacity?.available);
     // The staff member's clashing appointment that takes this time (earliest first).
     const clash = available ? undefined : capacity?.staffConflicts[0];
@@ -1065,7 +1106,19 @@ export async function getAvailableDays(query: AvailableDaysQuery, staffActor: { 
   ]);
   const holidayDates = new Set(holidays.map((holiday) => holiday.date));
   const blockedKeys = new Set(blockedSlots.map((slot) => `${slot.date}|${slot.slotCode}`));
-  const route = type === AppointmentType.OCULAR ? ocularRouteFromQuery(query.travelMinutes, query.distanceKm) : undefined;
+  const route = type === AppointmentType.OCULAR
+    ? ocularRouteFromQuery(query.travelMinutes, query.distanceKm, query.siteLat, query.siteLng)
+    : undefined;
+  // Drives between the new site and the oculars that month (only the chosen staff member's, to keep
+  // the route lookups few; other staff then go through the shop, the safer side).
+  const siteLegs = route
+    ? await siteLegsForDates(
+      snapshot,
+      bookableDates,
+      SLOT_CODES.map((slotCode) => ({ type, slotCode, ...route })),
+      salesStaffId,
+    )
+    : undefined;
   const days = dates.map((date) => {
     if (date < minDate || holidayDates.has(date)) return closedDay(date);
     const customerAppointments = customerId
@@ -1075,7 +1128,7 @@ export async function getAvailableDays(query: AvailableDaysQuery, staffActor: { 
     const available = SLOT_CODES.filter((slotCode) =>
       !blockedKeys.has(`${date}|${slotCode}`)
       && !customerAppointments.some((appointment) => slotsOverlap(appointment.slotCode, slotCode))
-      && slotCapacity(snapshot, date, slotCode, type, salesStaffId, route).available,
+      && slotCapacity(snapshot, date, slotCode, type, salesStaffId, route, siteLegs).available,
     ).length;
     const status: AvailableDayStatus = available === 0 ? 'full' : available < SLOT_CODES.length ? 'partial' : 'open';
     return { date, status, available, total: SLOT_CODES.length };
@@ -2042,6 +2095,7 @@ async function customerSubmitOcularLocationLocked(
   await assertOcularWindowFree(appointment, {
     travelDurationMinutes: ocularVisitData.travelDurationMinutes,
     distanceKm: ocularVisitData.distanceKm,
+    customerLocation: ocularVisitData.customerLocation,
   });
 
   appointment.latitude = ocularVisitData.latitude;

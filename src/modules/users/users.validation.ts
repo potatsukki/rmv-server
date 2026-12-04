@@ -84,6 +84,9 @@ export const salesStaffLookupQuerySchema = z.object({
   /** A new ocular visit's pinned site: one-way drive (minutes) and route km. Without them it takes the whole day. */
   travelMinutes: z.coerce.number().int().min(0).max(600).optional(),
   distanceKm: z.coerce.number().min(0).max(1000).optional(),
+  /** Ocular only: the pinned site, so it can be chained with the staff's other oculars that day. */
+  siteLat: z.coerce.number().min(-90).max(90).optional(),
+  siteLng: z.coerce.number().min(-180).max(180).optional(),
   search: z.string().trim().optional(),
 }).superRefine((value, ctx) => {
   if ((value.date && !value.slotCode) || (!value.date && value.slotCode)) {

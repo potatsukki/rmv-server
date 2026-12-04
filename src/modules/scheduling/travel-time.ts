@@ -7,11 +7,14 @@ import { AppointmentStatus, AppointmentType, SLOT_CODES } from '../../utils/cons
  * scheduling, the staff picker) and every schedule shown on screen comes from these functions.
  * The web does not compute travel time: the API sends `ocularSchedule` / `travelLabel` from here.
  *
- * Model (user decisions 2026-11-26):
+ * Model (user decisions 2026-11-26, chaining 2026-12-04):
  * - A consultation keeps its sales staff busy for its one-hour slot at the office.
  * - An ocular visit is a round trip shop → site → shop: preparation (15 min) + the rounded drive
- *   + a traffic allowance each way + 1.5 hr on site. Two oculars on one day are never chained
- *   site to site; the staff is back at the shop between them.
+ *   + a traffic allowance each way + 1.5 hr on site.
+ * - Two oculars of one staff member on one day may be chained: after 1.5 hr at the earlier site
+ *   the staff drives straight to the later one (directChainFits). The drive between the sites is
+ *   rounded and gets the same traffic allowance. Without both site pins, or without that drive
+ *   (route lookup failed), the staff goes back to the shop between them, as before.
  * - The route (OpenRouteService, shop → site) has no live traffic, so the allowance stands in for it.
  * - An ocular visit with no route yet (no site pin) keeps its staff busy the whole day.
  * - Getting back after 5:00 PM is a warning, not a block.
@@ -71,26 +74,44 @@ export function legMinutes(travelMinutes: number, distanceKm?: number | null): n
   return roundTravelMinutes(travelMinutes) + (isNearShop(distanceKm) ? 0 : OCULAR_TRAFFIC_BUFFER_MINUTES);
 }
 
+/** A map point (WGS84). */
+export type LatLng = { lat: number; lng: number };
+
 /** An ocular site's route from the shop, as saved on the appointment. */
 export type OcularRoute = {
   /** One-way drive from the shop (route estimate, no traffic). */
   travelDurationMinutes?: number | null;
   /** Route distance from the shop. */
   distanceKm?: number | null;
+  /** The site pin (same field as the appointment), so two oculars on one day can be chained. */
+  customerLocation?: { lat?: number | null; lng?: number | null } | null;
 };
 
 /**
- * The route a lookup passed as query strings (`travelMinutes`, `distanceKm`), or undefined when
- * there is none. Express 5 keeps req.query as raw strings even after validation.
+ * The route a lookup passed as query strings (`travelMinutes`, `distanceKm`, and the site pin
+ * `siteLat`/`siteLng`), or undefined when there is none. Express 5 keeps req.query as raw strings
+ * even after validation.
  */
-export function ocularRouteFromQuery(travelMinutes?: unknown, distanceKm?: unknown): OcularRoute | undefined {
-  const toNumber = (value: unknown) => {
+export function ocularRouteFromQuery(
+  travelMinutes?: unknown,
+  distanceKm?: unknown,
+  siteLat?: unknown,
+  siteLng?: unknown,
+): OcularRoute | undefined {
+  const toNumber = (value: unknown, min = 0) => {
     if (value === undefined || value === null || value === '') return undefined;
     const number = Number(value);
-    return Number.isFinite(number) && number >= 0 ? number : undefined;
+    return Number.isFinite(number) && number >= min ? number : undefined;
   };
   const travel = toNumber(travelMinutes);
-  return travel === undefined ? undefined : { travelDurationMinutes: travel, distanceKm: toNumber(distanceKm) };
+  if (travel === undefined) return undefined;
+  const lat = toNumber(siteLat, -90);
+  const lng = toNumber(siteLng, -180);
+  return {
+    travelDurationMinutes: travel,
+    distanceKm: toNumber(distanceKm),
+    ...(lat !== undefined && lng !== undefined ? { customerLocation: { lat, lng } } : {}),
+  };
 }
 
 export type ScheduledVisit = OcularRoute & {
@@ -118,17 +139,87 @@ export function staffBusyWindow(visit: ScheduledVisit): { start: number; end: nu
   return { start: start - leg - OCULAR_PREP_MINUTES, end: start + OCULAR_SITE_MINUTES + leg };
 }
 
+/** The site pin of a visit, or undefined when it has none. */
+export function siteLocation(visit: OcularRoute): LatLng | undefined {
+  const lat = visit.customerLocation?.lat;
+  const lng = visit.customerLocation?.lng;
+  return typeof lat === 'number' && Number.isFinite(lat) && typeof lng === 'number' && Number.isFinite(lng)
+    ? { lat, lng }
+    : undefined;
+}
+
+/** The drive between two ocular sites, as the route service gave it (no traffic). */
+export type SiteLeg = { travelMinutes: number; distanceKm: number };
+/** The drive from one site to another, or undefined when it is not known (no chaining then). */
+export type SiteLegLookup = (from: LatLng, to: LatLng) => SiteLeg | undefined;
+
+/** One drive between two sites ("from>to"), keyed like the route cache (5 decimals). */
+export function siteLegKey(from: LatLng, to: LatLng): string {
+  return `${from.lat.toFixed(5)},${from.lng.toFixed(5)}>${to.lat.toFixed(5)},${to.lng.toFixed(5)}`;
+}
+
+/** Both oculars have a route and a pin, and the earlier one ends early enough that a chain could fit. */
+function chainCandidate(earlier: ScheduledVisit, later: ScheduledVisit) {
+  if (earlier.type !== AppointmentType.OCULAR || later.type !== AppointmentType.OCULAR) return undefined;
+  if (!staffBusyWindow(earlier) || !staffBusyWindow(later)) return undefined;
+  const start = slotStartMinutes(earlier.slotCode);
+  const laterStart = slotStartMinutes(later.slotCode);
+  if (start === undefined || laterStart === undefined || start + OCULAR_SITE_MINUTES > laterStart) return undefined;
+  const from = siteLocation(earlier);
+  const to = siteLocation(later);
+  return from && to ? { start, laterStart, from, to } : undefined;
+}
+
+/**
+ * True when the staff can go straight from the earlier ocular's site to the later one's (user
+ * decision 2026-12-04): 1.5 hr on site, then the drive between the sites (rounded up to 30 min, plus
+ * the traffic allowance unless they are 4 km or less apart) ends by the later visit's time. No prep
+ * at the shop and no trip back in between. False without both pins or without the drive.
+ */
+export function directChainFits(earlier: ScheduledVisit, later: ScheduledVisit, siteLegs?: SiteLegLookup): boolean {
+  if (!siteLegs) return false;
+  const candidate = chainCandidate(earlier, later);
+  if (!candidate) return false;
+  const leg = siteLegs(candidate.from, candidate.to);
+  if (!leg) return false;
+  return candidate.start + OCULAR_SITE_MINUTES + legMinutes(leg.travelMinutes, leg.distanceKm) <= candidate.laterStart;
+}
+
 /**
  * True when one sales staff member can't hold both appointments on the same date: their busy
- * times overlap (staffBusyWindow). An ocular visit with no route still takes the whole day.
+ * times overlap (staffBusyWindow) and, for two oculars, the staff can't go straight from the
+ * earlier site to the later one (directChainFits, only with `siteLegs`). An ocular visit with no
+ * route still takes the whole day.
  */
-export function appointmentsConflict(a: ScheduledVisit, b: ScheduledVisit): boolean {
+export function appointmentsConflict(a: ScheduledVisit, b: ScheduledVisit, siteLegs?: SiteLegLookup): boolean {
   const windowA = staffBusyWindow(a);
   const windowB = staffBusyWindow(b);
-  if (windowA && windowB) return windowA.start < windowB.end && windowB.start < windowA.end;
+  if (windowA && windowB) {
+    if (!(windowA.start < windowB.end && windowB.start < windowA.end)) return false;
+    return !directChainFits(a, b, siteLegs) && !directChainFits(b, a, siteLegs);
+  }
   return a.type === AppointmentType.OCULAR
     || b.type === AppointmentType.OCULAR
     || slotsOverlap(a.slotCode, b.slotCode);
+}
+
+/**
+ * The drives between sites a chain check needs: for each incoming visit and each other ocular it
+ * clashes with via the shop, the drive from the earlier site to the later one, when the gap leaves
+ * room for 1.5 hr on site. Deduplicated, so each drive is looked up once.
+ */
+export function siteLegsNeeded(incoming: ScheduledVisit[], others: ScheduledVisit[]): Array<{ from: LatLng; to: LatLng }> {
+  const pairs = new Map<string, { from: LatLng; to: LatLng }>();
+  for (const visit of incoming) {
+    for (const other of others) {
+      if (!appointmentsConflict(visit, other)) continue;
+      const startVisit = slotStartMinutes(visit.slotCode) ?? 0;
+      const startOther = slotStartMinutes(other.slotCode) ?? 0;
+      const candidate = startVisit <= startOther ? chainCandidate(visit, other) : chainCandidate(other, visit);
+      if (candidate) pairs.set(siteLegKey(candidate.from, candidate.to), { from: candidate.from, to: candidate.to });
+    }
+  }
+  return [...pairs.values()];
 }
 
 /** "8:05 AM" for minutes of the day. */
