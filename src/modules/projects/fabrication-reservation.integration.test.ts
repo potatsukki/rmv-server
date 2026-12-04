@@ -145,45 +145,51 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
     expect({ label, ...problems }).toEqual({ label, overlaps: [], doubleOnTeam: [], repeatedAutoAssign: [] });
   }
 
-  it('the periodic sweep starts a paid reserved project on its engineer target date', async () => {
+  // QA 2026-12-04 ("hindi na dapat babased … sa Due date. sa lifecycle na lamang"): the target date
+  // no longer frees a fabricator. The reserved project waits until the current one reaches Quality Check.
+  it('the periodic sweep never starts a paid reserved project on its target date, only once the current project reaches Quality Check', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-11-18T02:00:00Z'));
     let stop: (() => void) | undefined;
     try {
       const ana = await fabricator('ana');
-      const current = await inFabrication('PRJ-2026-09001', ana, FabricationStatus.CUTTING, [], {
+      const current = await inFabrication('PRJ-2026-09001', ana, FabricationStatus.FINISHING, [], {
         estimatedCompletionDate: new Date('2026-11-22T17:00:00+08:00'),
       });
       const reserved = await notStarted('PRJ-2026-09002', { leadId: ana, paidAt: new Date('2026-11-17T02:00:00Z') });
-      stop = await startFabricationSchedule(); // Boot: deadline is four Manila days away.
-      expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
-      vi.setSystemTime(new Date('2026-11-18T16:00:00Z')); // Midnight Nov 19 in Manila: now three days away.
-      await periodic.tick!();
+      stop = await startFabricationSchedule();
       expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
       vi.setSystemTime(new Date('2026-11-21T16:00:00Z')); // Midnight Nov 22: the target calendar date.
       await periodic.tick!();
+      expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+      vi.setSystemTime(new Date('2026-11-30T16:00:00Z')); // A week late: still in Finishing, still waits.
+      await periodic.tick!();
+      expect(await statusOf(reserved.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+      await expectNoOverlap('target date passed, still finishing');
+
+      await createFabricationUpdate({ projectId: current, status: FabricationStatus.QUALITY_CHECK, notes: 'Checked' }, ana, [Role.FABRICATION_STAFF]);
       expect(await statusOf(reserved.id)).toBe(ProjectStatus.FABRICATION);
       expect(await leadOf(reserved.id)).toBe(ana);
-      expect((await FabricationUpdate.findOne({ projectId: current }))?.status).toBe(FabricationStatus.CUTTING);
-      await expectNoOverlap('engineer target completion date');
+      await expectNoOverlap('started at Quality Check');
     } finally {
       stop?.();
       vi.useRealTimers();
     }
   });
 
-  // 2026-12-02 ("mag-aautomatic na mag-assign na nearest na sa deadline"; user chose "Agad kay Juan
-  // (reserve)"): nobody free → the paid project is reserved at once for the busy fabricator whose
-  // workshop project has the nearest deadline, and starts on that deadline (or Quality Check).
-  it('reserves each paid project for the busy fabricator with the nearest deadline, then starts it on that date', async () => {
+  // 2026-12-04: nobody free → the paid project is reserved at once for the busy fabricator whose
+  // current project is furthest along (lifecycle %), whatever its target date; it starts when every
+  // item of that project reaches Quality Check.
+  it('reserves each paid project for the busy fabricator furthest along, then starts it at Quality Check, not on a date', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-12-02T02:00:00Z'));
     try {
       const juan = await fabricator('juan');
       const pedro = await fabricator('pedro');
       await fabricator('away', { availabilityStatus: 'on_leave' });
-      await inFabrication('PRJ-2026-01001', pedro, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2026-12-18T17:00:00+08:00') });
-      await inFabrication('PRJ-2026-01002', juan, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2026-12-10T17:00:00+08:00') });
+      // Pedro's date is nearer, but Juan's project is further along (Finishing 63% vs Welding 38%).
+      await inFabrication('PRJ-2026-01001', pedro, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2026-12-10T17:00:00+08:00') });
+      const juansCurrent = await inFabrication('PRJ-2026-01002', juan, FabricationStatus.FINISHING, [], { estimatedCompletionDate: new Date('2026-12-18T17:00:00+08:00') });
       const p1 = await notStarted('PRJ-2026-01003', { paidAt: new Date('2026-12-01T02:00:00Z') });
       const p2 = await notStarted('PRJ-2026-01004', { paidAt: new Date('2026-12-01T03:00:00Z') });
       const p3 = await notStarted('PRJ-2026-01005', { paidAt: new Date('2026-12-01T04:00:00Z') });
@@ -193,25 +199,27 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
       expect([await leadOf(p2.id), await statusOf(p2.id)]).toEqual([pedro, ProjectStatus.PAYMENT_PENDING]);
       expect(await leadOf(p3.id)).toBeNull(); // each already has a paid next project
       const juanNotice = noticeTo(juan, 'Auto-assigned as Lead')[0];
-      expect(String(juanNotice?.[3])).toContain('PRJ-2026-01002 has the nearest deadline (Dec 10, 2026)');
+      expect(String(juanNotice?.[3])).toContain('PRJ-2026-01002 is the furthest along (63% complete)');
+      expect(String(juanNotice?.[3])).toContain('when PRJ-2026-01002 reaches Quality Check');
       expect(groupNoticeTo(engineerId, 'Fabrication Team Assigned Automatically')).toHaveLength(2);
       expect(teamUpdatePushed(p1.id)).toBe(true);
       expect(await getFabricationQueueStatus(p1.id)).toMatchObject({
-        kind: 'reserved', paid: true, lead: { staffId: juan }, blocking: { projectNumber: 'PRJ-2026-01002' },
+        kind: 'reserved', paid: true, lead: { staffId: juan }, blocking: { projectNumber: 'PRJ-2026-01002', progressPercent: 63 },
       });
-      await expectNoOverlap('reserved by nearest deadline');
+      await expectNoOverlap('reserved by progress');
 
-      // Dec 9: still before Juan's deadline. Nothing changes, nothing is assigned twice.
-      vi.setSystemTime(new Date('2026-12-09T02:00:00Z'));
+      // Pedro's target date passes while still in Welding: nothing starts, nothing is assigned twice.
+      vi.setSystemTime(new Date('2026-12-11T02:00:00Z'));
       await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(0);
-      // Midnight Dec 10 in Manila: Juan's deadline day. His reserved project starts; P3 is now
-      // reserved for him as the one with the nearest deadline again (P1's new target).
-      vi.setSystemTime(new Date('2026-12-09T16:00:00Z'));
-      await autoAssignWaitingFabricationProjects('sweep');
+      expect(await statusOf(p2.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+
+      // Juan's project reaches Quality Check: his reserved project starts, and P3 is reserved for
+      // him as his next one (he has no paid next project now; Pedro still has P2).
+      await createFabricationUpdate({ projectId: juansCurrent, status: FabricationStatus.QUALITY_CHECK, notes: 'Checked' }, juan, [Role.FABRICATION_STAFF]);
       expect(await statusOf(p1.id)).toBe(ProjectStatus.FABRICATION);
       expect(await statusOf(p2.id)).toBe(ProjectStatus.PAYMENT_PENDING);
       expect(await leadOf(p3.id)).toBe(juan);
-      await expectNoOverlap('started on the deadline');
+      await expectNoOverlap('started at Quality Check');
     } finally {
       vi.useRealTimers();
     }
@@ -221,8 +229,8 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
     const juan = await fabricator('juan');
     const pedro = await fabricator('pedro');
     const rey = await fabricator('rey');
-    await inFabrication('PRJ-2026-02001', juan, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2099-01-10T17:00:00+08:00') });
-    const pedrosCurrent = await inFabrication('PRJ-2026-02002', pedro, FabricationStatus.FINISHING, [], { estimatedCompletionDate: new Date('2099-01-18T17:00:00+08:00') });
+    await inFabrication('PRJ-2026-02001', juan, FabricationStatus.FINISHING, [], { estimatedCompletionDate: new Date('2099-01-10T17:00:00+08:00') });
+    const pedrosCurrent = await inFabrication('PRJ-2026-02002', pedro, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2099-01-18T17:00:00+08:00') });
     await inFabrication('PRJ-2026-02003', rey, FabricationStatus.CUTTING, [], { estimatedCompletionDate: new Date('2099-01-25T17:00:00+08:00') });
     const auto = await notStarted('PRJ-2026-02004', { paidAt: new Date('2026-12-01T02:00:00Z') });
     await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(1);
@@ -234,9 +242,11 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
     vi.mocked(createAndSendNotification).mockClear();
     vi.mocked(notifyUsers).mockClear();
 
-    // Pedro reaches Quality Check long before Juan's deadline: the system reservation moves to him
+    // Pedro reaches Quality Check before Juan (who was further along): the system reservation moves to him
     // and starts at once. Rey's reservation (by hand) stays with Rey.
-    await createFabricationUpdate({ projectId: pedrosCurrent, status: FabricationStatus.QUALITY_CHECK, notes: 'Checked' }, pedro, [Role.FABRICATION_STAFF]);
+    for (const status of [FabricationStatus.ASSEMBLY, FabricationStatus.FINISHING, FabricationStatus.QUALITY_CHECK]) {
+      await createFabricationUpdate({ projectId: pedrosCurrent, status, notes: status }, pedro, [Role.FABRICATION_STAFF]);
+    }
     expect([await leadOf(auto.id), await statusOf(auto.id)]).toEqual([pedro, ProjectStatus.FABRICATION]);
     expect([await leadOf(manual.id), await statusOf(manual.id)]).toEqual([rey, ProjectStatus.PAYMENT_PENDING]);
     expect(noticeTo(pedro, 'Reserved Project Moved to You')).toHaveLength(1);
@@ -314,8 +324,8 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
 
     await createFabricationUpdate({ projectId: current, status: FabricationStatus.QUALITY_CHECK, notes: 'Checked' }, andrew, [Role.FABRICATION_STAFF]);
     expect(await statusOf(reserved)).toBe(ProjectStatus.FABRICATION);
-    // The older project in line only now gets Andrew, as his NEXT project (nearest deadline,
-    // 2026-12-02): it waits for him instead of starting before his reservation.
+    // The older project in line only now gets Andrew, as his NEXT project (furthest along,
+    // 2026-12-04): it waits for him instead of starting before his reservation.
     expect([await leadOf(olderInLine), await statusOf(olderInLine)]).toEqual([andrew, ProjectStatus.PAYMENT_PENDING]);
     await autoAssignWaitingFabricationProjects('sweep');
     expect(await statusOf(olderInLine)).toBe(ProjectStatus.PAYMENT_PENDING);

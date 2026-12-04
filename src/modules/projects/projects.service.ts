@@ -43,7 +43,6 @@ import type { SlotCode } from '../../utils/constants.js';
 import { v4 as uuidv4 } from 'uuid';
 import { PaymentStageStatus } from '../../utils/constants.js';
 import { getInstallmentConfig } from '../config/config.service.js';
-import { deadlineFreeFrom, deadlineTime } from './fabrication-deadline.js';
 import { describeDeliveryFee } from '../delivery/delivery-rates.js';
 import { applyFeeCreditsToNewPlans, markDesignFeeNotCharged } from './design-fee.service.js';
 import { generateProjectNumber } from '../../utils/projectNumber.js';
@@ -2312,9 +2311,10 @@ async function assignFabricationStaffLocked(
   await assertFabricatorsFree(projectId, started ? joining : joining.filter((id) => id !== leadId));
 
   // Saved only if nobody changed the team since it was read (the system's auto-assign included).
-  // A person chose this team, so it is no longer the system's pick.
+  // A person chose this team, so it is no longer the system's pick. The status read must still
+  // hold too: a reservation that started meanwhile for its old lead no longer takes a busy lead.
   const saved = await Project.findOneAndUpdate(
-    { _id: project._id, fabricationLeadId: current.leadId ?? null, ...assistantsFilter(project.fabricationAssistantIds) },
+    { _id: project._id, status: project.status, fabricationLeadId: current.leadId ?? null, ...assistantsFilter(project.fabricationAssistantIds) },
     { $set: { fabricationLeadId: leadId, fabricationAssistantIds: assistantIds, fabricationAutoAssignedAt: null } },
     { returnDocument: 'after' },
   );
@@ -2400,32 +2400,26 @@ async function assertFabricationTeamAssignable(project: { _id: Types.ObjectId; s
   }
 }
 
-type AutoAssignFromProject = { _id: string; projectNumber?: string; title?: string; stage?: string | null; estimatedCompletionDate?: Date | string | null };
+type AutoAssignFromProject = { _id: string; projectNumber?: string; title?: string; stage?: string | null; progressPercent?: number | null };
 
 /**
- * Why the system picked this lead: free now, their project reached its deadline / Quality Check, or
- * (2026-12-02, nobody free) their workshop project has the nearest deadline: the project is reserved
- * for them and starts when that project reaches its deadline or Quality Check.
+ * Why the system picked this lead: free now, every item of their project reached Quality Check, or
+ * (nobody free) their workshop project is the furthest along in the lifecycle (2026-12-04, lifecycle
+ * only): the project is reserved for them and starts when every item of that project reaches Quality Check.
  */
 export type FabricationAutoAssignReason =
   | { kind: 'free' }
   | { kind: 'nearest_completion'; fromProject: AutoAssignFromProject }
-  | { kind: 'nearest_deadline'; fromProject: AutoAssignFromProject };
-
-const stageText = (stage?: string | null) => (stage ? stage.replace(/_/g, ' ').replace(/\b\w/g, (char) => char.toUpperCase()) : 'Quality Check');
+  | { kind: 'furthest_along'; fromProject: AutoAssignFromProject };
 
 function autoAssignReasonText(reason: FabricationAutoAssignReason) {
   if (reason.kind === 'free') return 'they were free';
   const from = reason.fromProject;
-  if (reason.kind === 'nearest_deadline') {
-    const name = from.projectNumber || from.title || 'their current project';
-    return from.estimatedCompletionDate
-      ? `${name} has the nearest deadline (${readableDay(manilaToday(new Date(from.estimatedCompletionDate)))})`
-      : `nobody was free and ${name} has no deadline set yet`;
+  const name = from.projectNumber || from.title || 'their current project';
+  if (reason.kind === 'furthest_along') {
+    return `nobody was free and ${name} is the furthest along${from.progressPercent != null ? ` (${from.progressPercent}% complete)` : ''}`;
   }
-  return from.estimatedCompletionDate
-    ? `${from.projectNumber || from.title || 'their current project'} qualifies for the next project (deadline ${readableDay(manilaToday(new Date(from.estimatedCompletionDate)))})`
-    : `${from.projectNumber || from.title || 'their current project'} reached ${stageText(from.stage)}`;
+  return `${name} reached Quality Check`;
 }
 
 type ProjectDocument = HydratedDocument<IProject>;
@@ -2462,7 +2456,7 @@ async function finishFabricationTeamAssignment(
   }
   const fabricationUpdatesUnlocked = project.status === ProjectStatus.FABRICATION;
   const waitingForText = start.waitingFor
-    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} reaches its target completion date or reaches Quality Check.`
+    ? `This project starts automatically when ${start.waitingFor.projectNumber || start.waitingFor.title || 'the lead\'s current project'} reaches Quality Check (every item).`
     : null;
 
   try {
@@ -2490,7 +2484,7 @@ async function finishFabricationTeamAssignment(
           fromProjectId: automatic.fromProject._id,
           fromProjectNumber: automatic.fromProject.projectNumber,
           fromStage: automatic.fromProject.stage,
-          fromDeadline: automatic.fromProject.estimatedCompletionDate ?? null,
+          fromProgressPercent: automatic.fromProject.progressPercent ?? null,
         } : {}),
       } : {}),
     },
@@ -2612,9 +2606,9 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
       availabilityStatus: { $nin: [StaffAvailabilityStatus.ON_LEAVE, StaffAvailabilityStatus.UNAVAILABLE] },
     }).select('firstName lastName');
     if (!lead) return null;
-    // Nearest deadline (2026-12-02): the lead may still be busy; the project is then reserved for
-    // them and starts at their deadline / Quality Check (startReservedProject keeps it waiting).
-    if (reason.kind !== 'nearest_deadline') {
+    // Furthest along (nobody free): the lead may still be busy; the project is then reserved for
+    // them and starts once every item of their project reaches Quality Check (startReservedProject keeps it waiting).
+    if (reason.kind !== 'furthest_along') {
       try {
         await assertFabricatorsFree(projectId, [leadId]);
       } catch {
@@ -2636,7 +2630,7 @@ export async function autoAssignFabricationLead(projectId: string, leadId: strin
 }
 
 /**
- * A project the SYSTEM reserved for a busy lead (nearest deadline) goes to someone who became free
+ * A project the SYSTEM reserved for a busy lead (furthest along) goes to someone who became free
  * first, so it starts sooner (2026-12-02). A team chosen by a person is never moved (QA 2026-11-30).
  * Returns null when nothing changed: the project started, was changed by hand, or the old lead or
  * the new one is no longer in that state.
@@ -2822,14 +2816,16 @@ const FABRICATION_WORKLOAD_STATUSES = WORKSHOP_STATUSES;
 export type FabricationWorkloadStatus = 'available' | 'busy' | 'on_leave' | 'unavailable';
 export type FabricationWorkloadRole = 'lead' | 'assistant' | 'delivery_crew';
 /**
- * Workshop load from lead / assistant work only: free (no team project), finishing (every team
- * project reached its target date or Quality Check, so they can take the next project) or busy.
+ * Workshop load from lead / assistant work only: free (no team project), finishing ("Eligible for
+ * assignment": every item of every team project reached Quality Check, so they can take the next
+ * project) or busy ("Assigned"). Lifecycle only (2026-12-04): the target date no longer counts.
  */
 export type FabricationTeamStatus = 'free' | 'finishing' | 'busy';
 
 /**
  * Every active fabrication staff member with the projects they are currently on, listed in the
- * order the next project should go to them: free first, then the ones nearest completion.
+ * order the next project should go to them: free first, then eligible ones furthest along in the
+ * lifecycle, then busy ones furthest along, then away.
  */
 export async function listFabricationStaffWorkload() {
   const staff = await User.find({ roles: Role.FABRICATION_STAFF, isActive: true })
@@ -2876,24 +2872,29 @@ export async function listFabricationStaffWorkload() {
       if (!roles.length) return [];
       // Before fabrication starts (payment pending) nothing is done yet.
       const { nearCompletion, ...progress } = progressByProject.get(String(project._id))
-        ?? { nearCompletion: false, ...fabricationProgress(undefined, project.deliveryType) };
+        ?? { nearCompletion: false, ...fabricationProgress(undefined, project.deliveryType), averagePercent: 0, tracks: [] };
       return [{
         _id: project._id.toString(),
         projectNumber: project.projectNumber,
         title: project.title,
         status: project.status,
+        deliveryType: project.deliveryType ?? null,
         roles,
         ...progress,
         nearCompletion,
         estimatedCompletionDate: project.estimatedCompletionDate ?? null,
-        freeFrom: deadlineFreeFrom(project.estimatedCompletionDate),
       }];
-    }).sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate));
-    // When this person is free of workshop work: their lead / assistant projects finishing.
-    const teamProjects = activeProjects.filter((project) => project.roles.some((role) => role !== 'delivery_crew'));
+    });
+    // Lead / assistant projects first (in the order they were created), delivery crew duty after.
+    const isTeam = (project: typeof activeProjects[number]) => project.roles.some((role) => role !== 'delivery_crew');
+    activeProjects.sort((a, b) => Number(isTeam(b)) - Number(isTeam(a)));
+    // When this person is free of workshop work: every item of their lead / assistant projects at QC+.
+    const teamProjects = activeProjects.filter(isTeam);
     const teamStatus: FabricationTeamStatus = !teamProjects.length
       ? 'free'
       : teamProjects.every((project) => project.nearCompletion) ? 'finishing' : 'busy';
+    // One project at a time (2026-12-04): the one still in the workshop, else the newest one.
+    const currentProject = teamProjects.find((project) => !project.nearCompletion) ?? teamProjects[teamProjects.length - 1];
     const finishDates = teamProjects.map((project) => project.estimatedCompletionDate);
     const freeAt = teamProjects.length && finishDates.every(Boolean)
       ? new Date(Math.max(...finishDates.map((date) => new Date(date!).getTime())))
@@ -2943,33 +2944,29 @@ export async function listFabricationStaffWorkload() {
       lowestProgressPercent: lowestProgress,
       hasTeamProject: teamProjects.length > 0,
       teamStatus,
+      /** The one project they are on now, and how far it is (all its items; 100 when every item is Done). */
+      currentProjectId: currentProject?._id ?? null,
+      progressPercent: currentProject ? currentProject.averagePercent : null,
       reservedProjects,
       /** A paid project reserved for them as lead waits: it is their next project, not the queue's. */
       hasPaidReservation: reservedProjects.some((project) => project.paid && project.role === 'lead'),
     };
   });
 
-  // Free → eligible (target completion date or Quality Check) → busy → away. Eligible and busy
-  // groups use their earliest team deadline, undated last; ties preserve the staff name order.
+  // Free → eligible (every item at Quality Check) → busy → away (lifecycle only, 2026-12-04).
+  // Eligible and busy groups: their current project furthest along first; ties keep the name order.
   const group = (member: typeof members[number]) => {
     if (member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable') return 3;
     return member.teamStatus === 'free' ? 0 : member.teamStatus === 'finishing' ? 1 : 2;
   };
-  const teamDeadlines = (member: typeof members[number], workshopOnly: boolean) => member.activeProjects
-    .filter((project) => project.roles.some((role) => role !== 'delivery_crew') && (!workshopOnly || !project.nearCompletion))
-    .map((project) => deadlineTime(project.estimatedCompletionDate));
-  // Busy (2026-12-02, nearest deadline): when they are free of the workshop, i.e. the deadline of the
-  // project still holding them, not an earlier one that already reached Quality Check.
-  const earliest = (member: typeof members[number]) => (group(member) === 2
-    ? Math.max(...teamDeadlines(member, true))
-    : Math.min(...teamDeadlines(member, false)));
   return members
     .map((member, index) => ({ member, index }))
     .sort((a, b) => {
       const byGroup = group(a.member) - group(b.member);
       if (byGroup) return byGroup;
-      const byDeadline = earliest(a.member) - earliest(b.member);
-      if (group(a.member) === 1 || group(a.member) === 2) return byDeadline || a.index - b.index;
+      if (group(a.member) === 1 || group(a.member) === 2) {
+        return ((b.member.progressPercent ?? 0) - (a.member.progressPercent ?? 0)) || a.index - b.index;
+      }
       return a.index - b.index;
     })
     .map(({ member }) => member);

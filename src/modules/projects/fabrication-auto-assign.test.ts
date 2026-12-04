@@ -48,7 +48,7 @@ function member(overrides: Partial<Member>): Member {
     _id: 'staff', firstName: 'Ana', lastName: 'Reyes', availabilityNote: undefined,
     workloadStatus: 'available', activeProjectCount: 0, activeProjects: [], deliveryDates: [],
     freeAt: null, lowestProgressPercent: 100, hasTeamProject: false, teamStatus: 'free',
-    reservedProjects: [], hasPaidReservation: false,
+    reservedProjects: [], hasPaidReservation: false, currentProjectId: null, progressPercent: null,
     ...overrides,
   } as Member;
 }
@@ -75,11 +75,13 @@ beforeEach(() => {
 });
 
 describe('pickAutoAssignLead', () => {
-  it('names the eligible project with the earliest deadline, regardless of stage or progress', () => {
-    const early = { ...qcProject, _id: 'early', currentStage: FabricationStatus.FABRICATION, progressPercent: 10, estimatedCompletionDate: new Date('2026-11-21') };
-    const later = { ...qcProject, _id: 'later', progressPercent: 95, estimatedCompletionDate: new Date('2026-12-01') };
-    const finishing = member({ teamStatus: 'finishing', activeProjects: [later, qcProject, early] });
-    expect(pickAutoAssignLead([finishing])?.reason).toMatchObject({ kind: 'nearest_completion', fromProject: { _id: 'early', estimatedCompletionDate: early.estimatedCompletionDate } });
+  it('names their current project and its % (all items), not a target date (lifecycle only, 2026-12-04)', () => {
+    const older = { ...qcProject, _id: 'older', estimatedCompletionDate: new Date('2026-11-21') };
+    const finishing = member({ teamStatus: 'finishing', activeProjects: [older, qcProject], currentProjectId: 'p-qc', progressPercent: 75 });
+    expect(pickAutoAssignLead([finishing])?.reason).toEqual({
+      kind: 'nearest_completion',
+      fromProject: { _id: 'p-qc', projectNumber: 'PRJ-2026-00051', title: 'Gate', stage: FabricationStatus.QUALITY_CHECK, progressPercent: 75 },
+    });
   });
 
   it('takes the first free fabricator from the sorted workload list', () => {
@@ -90,10 +92,10 @@ describe('pickAutoAssignLead', () => {
 
   it('otherwise takes the one nearest completion, naming the project that reached Quality Check', () => {
     const away = member({ _id: 'away', workloadStatus: 'on_leave' });
-    const finishing = member({ _id: 'finishing', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject] });
+    const finishing = member({ _id: 'finishing', workloadStatus: 'busy', teamStatus: 'finishing', activeProjects: [qcProject], currentProjectId: 'p-qc', progressPercent: 75 });
     expect(pickAutoAssignLead([away, finishing])).toEqual({
       member: finishing,
-      reason: { kind: 'nearest_completion', fromProject: { _id: 'p-qc', projectNumber: 'PRJ-2026-00051', title: 'Gate', stage: 'quality_check', estimatedCompletionDate: null } },
+      reason: { kind: 'nearest_completion', fromProject: { _id: 'p-qc', projectNumber: 'PRJ-2026-00051', title: 'Gate', stage: 'quality_check', progressPercent: 75 } },
     });
   });
 
@@ -113,21 +115,21 @@ describe('pickAutoAssignLead', () => {
   });
 });
 
-describe('pickAutoAssignLead with allowBusy (nearest deadline, 2026-12-02)', () => {
+describe('pickAutoAssignLead with allowBusy (furthest along, lifecycle only 2026-12-04)', () => {
   const workshop = (id: string, date: string | null) => ({
     ...qcProject, _id: id, projectNumber: id, currentStage: FabricationStatus.WELDING, nearCompletion: false,
     estimatedCompletionDate: date ? new Date(date) : null,
   });
 
-  it('reserves for the first busy one (server order = nearest deadline), naming the project holding them', () => {
-    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-J', '2026-12-10')] });
-    const pedro = member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-P', '2026-12-18')] });
+  it('reserves for the first busy one (server order = furthest along), naming their current project and %', () => {
+    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-J', '2026-12-30')], currentProjectId: 'PRJ-J', progressPercent: 38 });
+    const pedro = member({ _id: 'pedro', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [workshop('PRJ-P', '2026-12-01')], currentProjectId: 'PRJ-P', progressPercent: 13 });
     expect(pickAutoAssignLead([juan, pedro])).toBeNull();
     expect(pickAutoAssignLead([juan, pedro], { allowBusy: true })).toEqual({
       member: juan,
       reason: {
-        kind: 'nearest_deadline',
-        fromProject: { _id: 'PRJ-J', projectNumber: 'PRJ-J', title: 'Gate', stage: FabricationStatus.WELDING, estimatedCompletionDate: new Date('2026-12-10') },
+        kind: 'furthest_along',
+        fromProject: { _id: 'PRJ-J', projectNumber: 'PRJ-J', title: 'Gate', stage: FabricationStatus.WELDING, progressPercent: 38 },
       },
     });
   });
@@ -142,10 +144,10 @@ describe('pickAutoAssignLead with allowBusy (nearest deadline, 2026-12-02)', () 
     expect(pickAutoAssignLead([juan, away], { allowBusy: true })).toBeNull();
   });
 
-  it('names the project still in the workshop, not an earlier-dated one already at Quality Check', () => {
+  it('names the project still in the workshop (the current one), not an older one already at Quality Check', () => {
     const atQc = { ...qcProject, _id: 'qc', estimatedCompletionDate: new Date('2026-12-03') };
-    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [atQc, workshop('PRJ-J', '2026-12-10')] });
-    expect(pickAutoAssignLead([juan], { allowBusy: true })?.reason).toMatchObject({ kind: 'nearest_deadline', fromProject: { _id: 'PRJ-J' } });
+    const juan = member({ _id: 'juan', workloadStatus: 'busy', teamStatus: 'busy', activeProjects: [atQc, workshop('PRJ-J', '2026-12-10')], currentProjectId: 'PRJ-J', progressPercent: 38 });
+    expect(pickAutoAssignLead([juan], { allowBusy: true })?.reason).toMatchObject({ kind: 'furthest_along', fromProject: { _id: 'PRJ-J' } });
   });
 });
 
@@ -258,7 +260,7 @@ describe('autoAssignWaitingFabricationProjects', () => {
     expect(mocks.assignLead).toHaveBeenCalledWith('p-1', 'lance', expect.objectContaining({ kind: 'nearest_completion' }));
   });
 
-  it('reserves for the busy one with the nearest deadline when nobody is free, and stops once each has a paid next project', async () => {
+  it('reserves for the busy one furthest along when nobody is free, and stops once each has a paid next project', async () => {
     mocks.projectFind.mockReturnValue([{ _id: 'p-1' }, { _id: 'p-2' }, { _id: 'p-3' }]);
     mocks.planFind.mockReturnValue([]);
     mocks.workload
@@ -269,7 +271,7 @@ describe('autoAssignWaitingFabricationProjects', () => {
     await expect(autoAssignWaitingFabricationProjects('payment_verified')).resolves.toBe(2);
     expect(mocks.assignLead).toHaveBeenCalledTimes(2);
     expect(mocks.assignLead).toHaveBeenNthCalledWith(1, 'p-1', 'free', { kind: 'free' });
-    expect(mocks.assignLead).toHaveBeenNthCalledWith(2, 'p-2', 'free', expect.objectContaining({ kind: 'nearest_deadline' }));
+    expect(mocks.assignLead).toHaveBeenNthCalledWith(2, 'p-2', 'free', expect.objectContaining({ kind: 'furthest_along' }));
   });
 
   it('skips a project whose assignment fails or was taken meanwhile, and never throws', async () => {

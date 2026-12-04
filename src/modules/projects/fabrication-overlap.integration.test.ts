@@ -154,7 +154,7 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
     expectOnlyRuleRefusals(results);
     await autoAssignWaitingFabricationProjects('sweep');
 
-    // Ana starts one; the other is reserved for her as her next project (nearest deadline, 2026-12-02).
+    // Ana starts one; the other is reserved for her as her next project (furthest along, 2026-12-04).
     expect([await leadOf(p1.id), await leadOf(p2.id)]).toEqual([ana, ana]);
     const statuses = [(await Project.findById(p1.id))?.status, (await Project.findById(p2.id))?.status];
     expect(statuses.filter((status) => status === ProjectStatus.FABRICATION)).toHaveLength(1);
@@ -267,32 +267,33 @@ describe.runIf(Boolean(uri))('fabrication teams: no overlap, no double assign (r
 
     const statusOf = async (id: string) => (await Project.findById(id))?.status;
     // Ben's project is at Ready for Delivery (past Quality Check): he starts the earliest waiting one.
-    // Nobody else is free, so PRJ-4 and PRJ-5 are reserved for the busy ones, nearest deadline first:
-    // Ben (PRJ-3 now has a target date from its 5 working days), then Ana (no date set). Cy is on leave.
+    // Nobody else is free, so PRJ-4 and PRJ-5 are reserved for the busy ones, furthest along first
+    // (lifecycle only, 2026-12-04): Ana (PRJ-1 in Welding, 38%), then Ben (PRJ-3 not started, 0%).
+    // Cy is on leave.
     await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(3);
     expect(await leadOf(p3.id)).toBe(ben);
     expect(await statusOf(p3.id)).toBe(ProjectStatus.FABRICATION);
-    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
-    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ana, ProjectStatus.PAYMENT_PENDING]);
-    await expectNoOverlap('nearest completion + reservations');
+    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ana, ProjectStatus.PAYMENT_PENDING]);
+    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
+    await expectNoOverlap('furthest along + reservations');
 
-    // Cancelled: Ana is free again and her reserved PRJ-5 starts on the next sweep. PRJ-4 stays
+    // Cancelled: Ana is free again and her reserved PRJ-4 starts on the next sweep. PRJ-5 stays
     // with Ben: a reservation moves only to someone free who has no next project, and Ana just
     // started hers.
     await transitionProject(p1, { status: ProjectStatus.CANCELLED, cancelReason: 'Customer backed out' }, adminId);
     await autoAssignWaitingFabricationProjects('sweep');
-    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ana, ProjectStatus.FABRICATION]);
-    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
+    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ana, ProjectStatus.FABRICATION]);
+    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ben, ProjectStatus.PAYMENT_PENDING]);
 
-    // Done: Ben's old project completes, but he is busy with PRJ-3: PRJ-4 keeps waiting for him.
+    // Done: Ben's old project completes, but he is busy with PRJ-3: PRJ-5 keeps waiting for him.
     await createFabricationUpdate({ projectId: p2, status: FabricationStatus.DONE, notes: 'Delivered' }, ben, [Role.FABRICATION_STAFF]);
     expect((await Project.findById(p2))?.status).toBe(ProjectStatus.COMPLETED);
-    expect(await statusOf(p4.id)).toBe(ProjectStatus.PAYMENT_PENDING);
+    expect(await statusOf(p5.id)).toBe(ProjectStatus.PAYMENT_PENDING);
 
-    // Re-teamed: the engineer gives PRJ-3 to Cy (on leave is allowed by hand); Ben starts PRJ-4.
+    // Re-teamed: the engineer gives PRJ-3 to Cy (on leave is allowed by hand); Ben starts PRJ-5.
     await assignFabricationStaff(p3.id, { fabricationLeadId: cy, fabricationAssistantIds: [], expectedLeadId: ben, expectedAssistantIds: [] }, engineerId);
     await autoAssignWaitingFabricationProjects('sweep');
-    expect([await leadOf(p4.id), await statusOf(p4.id)]).toEqual([ben, ProjectStatus.FABRICATION]);
+    expect([await leadOf(p5.id), await statusOf(p5.id)]).toEqual([ben, ProjectStatus.FABRICATION]);
 
     // Nothing runs twice.
     await expect(autoAssignWaitingFabricationProjects('sweep')).resolves.toBe(0);

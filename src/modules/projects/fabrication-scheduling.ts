@@ -6,7 +6,6 @@ import { AppError, ErrorCode } from '../../utils/appError.js';
 import { FabricationStatus, ProjectStatus } from '../../utils/constants.js';
 import { fabricationProgress, fabricationStageOrder, normalizeFabricationStatus } from '../../utils/fabricationLifecycle.js';
 import { acquireStaffLock, type SalesDayLocks } from '../appointments/sales-day-lock.js';
-import { deadlineReached } from './fabrication-deadline.js';
 
 const TZ = 'Asia/Manila';
 
@@ -22,9 +21,9 @@ export const WORKSHOP_STATUSES = [ProjectStatus.FABRICATION];
 
 /**
  * Quality Check is the last workshop stage (on-site: QC → Installation → Done; shop: QC → Ready
- * for Delivery → Done). Once every part of a project has reached it, the project is "near
- * completion" and its fabricators can take the next project (panel note 2026-11-27). This
- * stage qualifies independently of the engineer's target completion date.
+ * for Delivery → Done). Once EVERY item of a project has reached it, the project is "near
+ * completion" and its fabricators can take the next project (panel note 2026-11-27). Lifecycle
+ * only (2026-12-04): the engineer's target completion date no longer frees anyone.
  * Delivery / installation date unlocks remain stage-based.
  */
 export const NEAR_COMPLETION_STAGE = FabricationStatus.QUALITY_CHECK;
@@ -37,21 +36,33 @@ export function stageIsNearCompletion(status: string | null | undefined, deliver
   return reached >= 0 && reached >= order.indexOf(NEAR_COMPLETION_STAGE);
 }
 
-export interface FabricationTrackProgress {
-  /** Every track reached Quality Check or the engineer's target completion date has arrived. */
-  nearCompletion: boolean;
-  /** Stage of the slowest track. */
+/** One item's lifecycle (or the project-level track of a project without items). */
+export interface FabricationTrack {
+  itemId: string | null;
+  title: string | null;
   currentStage: FabricationStatus | null;
   stageIndex: number;
   stageCount: number;
   progressPercent: number;
 }
 
-type TrackedProject = { _id: unknown; status?: string; deliveryType?: string; estimatedCompletionDate?: Date | string | null };
+export interface FabricationTrackProgress {
+  /** Every track reached Quality Check or later. */
+  nearCompletion: boolean;
+  /** Stage of the slowest track. */
+  currentStage: FabricationStatus | null;
+  stageIndex: number;
+  stageCount: number;
+  progressPercent: number;
+  /** Average of the tracks' progress: 100 only when every item is Done. */
+  averagePercent: number;
+  tracks: FabricationTrack[];
+}
+
+type TrackedProject = { _id: unknown; status?: string; deliveryType?: string };
 
 /** "What if" views of the tracks: before a delete or a new update is saved (no-overlap guard). */
 export interface TrackProgressOptions {
-  now?: Date;
   /** Leave these updates out, as if they were already deleted. */
   excludeUpdateIds?: unknown[];
   /** Read this as the newest update of one track, as if it were already posted. */
@@ -72,7 +83,6 @@ export async function fabricationTrackProgress(
   options: TrackProgressOptions = {},
 ): Promise<Map<string, FabricationTrackProgress>> {
   const started = projects.filter((project) => project.status === ProjectStatus.FABRICATION);
-  const now = options.now ?? new Date();
   const ids = objectIds(started.map((project) => project._id));
   const excluded = objectIds(options.excludeUpdateIds || []);
   const [latest, items] = ids.length
@@ -82,7 +92,7 @@ export async function fabricationTrackProgress(
         { $sort: { createdAt: -1 } },
         { $group: { _id: { projectId: '$projectId', projectItemId: { $ifNull: ['$projectItemId', null] } }, status: { $first: '$status' } } },
       ]),
-      ProjectItem.find({ projectId: { $in: ids }, status: { $ne: ProjectStatus.CANCELLED } }).select('_id projectId').lean(),
+      ProjectItem.find({ projectId: { $in: ids }, status: { $ne: ProjectStatus.CANCELLED } }).select('_id projectId title').lean(),
     ])
     : [[], []];
 
@@ -91,31 +101,38 @@ export async function fabricationTrackProgress(
   if (options.withLatest) {
     latestByTrack.set(trackKey(options.withLatest.projectId, options.withLatest.projectItemId), options.withLatest.status);
   }
-  const itemsByProject = new Map<string, string[]>();
-  for (const item of items || []) {
+  const itemsByProject = new Map<string, Array<{ id: string; title: string | null }>>();
+  for (const item of (items || []) as Array<{ _id: unknown; projectId: unknown; title?: string }>) {
     const projectId = String(item.projectId);
-    itemsByProject.set(projectId, [...(itemsByProject.get(projectId) || []), String(item._id)]);
+    itemsByProject.set(projectId, [...(itemsByProject.get(projectId) || []), { id: String(item._id), title: item.title ?? null }]);
   }
 
   const result = new Map<string, FabricationTrackProgress>();
   for (const project of projects) {
     const projectId = String(project._id);
     if (project.status !== ProjectStatus.FABRICATION) {
-      result.set(projectId, { nearCompletion: false, ...fabricationProgress(undefined, project.deliveryType) });
+      result.set(projectId, { nearCompletion: false, ...fabricationProgress(undefined, project.deliveryType), averagePercent: 0, tracks: [] });
       continue;
     }
     const projectLevel = latestByTrack.get(trackKey(projectId));
-    const itemIds = itemsByProject.get(projectId) || [];
-    const statuses = itemIds.length
-      ? itemIds.map((itemId) => latestByTrack.get(trackKey(projectId, itemId)) ?? projectLevel)
-      : [projectLevel];
-    const slowest = statuses
-      .map((status) => fabricationProgress(status, project.deliveryType))
-      .reduce((low, next) => (next.stageIndex < low.stageIndex ? next : low));
+    const items = itemsByProject.get(projectId) || [];
+    const statuses = items.length
+      ? items.map((item) => ({ item, status: latestByTrack.get(trackKey(projectId, item.id)) ?? projectLevel }))
+      : [{ item: null, status: projectLevel }];
+    const tracks: FabricationTrack[] = statuses.map(({ item, status }) => ({
+      itemId: item?.id ?? null,
+      title: item?.title ?? null,
+      ...fabricationProgress(status, project.deliveryType),
+    }));
+    const slowest = tracks.reduce((low, next) => (next.stageIndex < low.stageIndex ? next : low));
     result.set(projectId, {
-      ...slowest,
-      nearCompletion: statuses.every((status) => stageIsNearCompletion(status, project.deliveryType))
-        || deadlineReached(project.estimatedCompletionDate, now),
+      currentStage: slowest.currentStage,
+      stageIndex: slowest.stageIndex,
+      stageCount: slowest.stageCount,
+      progressPercent: slowest.progressPercent,
+      averagePercent: Math.round((tracks.reduce((sum, track) => sum + track.stageIndex / track.stageCount, 0) / tracks.length) * 100),
+      tracks,
+      nearCompletion: statuses.every(({ status }) => stageIsNearCompletion(status, project.deliveryType)),
     });
   }
   return result;
@@ -191,7 +208,7 @@ export async function assertFabricatorsFree(projectId: string, staffIds: string[
   if (!conflicts.length) return;
 
   throw AppError.badRequest(
-    `${conflicts.map((conflict) => `${conflict.name} is still on ${projectLabel(conflict)} (${conflict.role})`).join('; ')}. A fabricator can take a new project once the current project's target completion date is reached or it reaches Quality Check.`,
+    `${conflicts.map((conflict) => `${conflict.name} is still on ${projectLabel(conflict)} (${conflict.role})`).join('; ')}. A fabricator can take a new project once every item of the current project reaches Quality Check.`,
     ErrorCode.FABRICATOR_ALREADY_ASSIGNED,
   );
 }

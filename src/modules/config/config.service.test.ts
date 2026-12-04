@@ -45,8 +45,8 @@ function buildVersion(id: string, value: unknown, iso: string) {
 }
 
 describe('config.service phase3 safeguards', () => {
-  it('rejects the retired advance-day setting instead of changing engineer-based availability', async () => {
-    await expect(upsertConfig('fabricator_near_deadline_days', { value: 3 }, 'admin')).rejects.toThrow("engineer's target completion date");
+  it('rejects the retired advance-day setting: availability follows the fabrication lifecycle', async () => {
+    await expect(upsertConfig('fabricator_near_deadline_days', { value: 3 }, 'admin')).rejects.toThrow('fabrication lifecycle');
     expect(mockConfigUpdate).not.toHaveBeenCalled();
   });
 

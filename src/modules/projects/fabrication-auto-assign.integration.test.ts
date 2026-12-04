@@ -113,7 +113,7 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     return lead ? String(lead) : null;
   };
 
-  it('reserves a paid project for the busy lead when nobody is free (nearest deadline), then starts it when their project reaches Quality Check', async () => {
+  it('reserves a paid project for the busy lead when nobody is free (furthest along), then starts it when their project reaches Quality Check', async () => {
     const ana = await fabricator('ana');
     await fabricator('ben', { availabilityStatus: StaffAvailabilityStatus.ON_LEAVE });
     const p1 = await inFabrication('PRJ-2026-00001', ana, FabricationStatus.FINISHING);
@@ -125,7 +125,8 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     expect((await Project.findById(p2))?.status).toBe(ProjectStatus.PAYMENT_PENDING);
     const audit = await AuditLog.findOne({ action: AuditAction.FABRICATION_ASSIGNED, targetId: p2 }).lean();
     expect(audit?.actorId).toBeUndefined();
-    expect(audit?.details).toMatchObject({ automatic: true, reason: 'nearest_deadline', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'finishing' });
+    // Lifecycle only (2026-12-04): Finishing is stage 5 of 8 = 63%.
+    expect(audit?.details).toMatchObject({ automatic: true, reason: 'furthest_along', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'finishing', fromProgressPercent: 63 });
     expect(audit?.details).toMatchObject({ fabricationUpdatesUnlocked: false, waitingForProjectNumber: 'PRJ-2026-00001' });
     await expect(autoAssignWaitingFabricationProjects('test')).resolves.toBe(0);
 
@@ -184,7 +185,7 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
 
     await recordCashPayment(stageId, 500, cashierId);
 
-    // 2026-12-02: reserved for Ana (nearest deadline); it starts when her project frees her.
+    // Reserved for Ana (furthest along, 2026-12-04); it starts when every item of her project reaches Quality Check.
     expect(await leadOf(id)).toBe(ana);
     expect((await Project.findById(id))?.status).toBe(ProjectStatus.PAYMENT_PENDING);
     expect(vi.mocked(notifyUsers).mock.calls.some(([recipients, , title]) => title === 'Fabrication Team Assigned Automatically'
