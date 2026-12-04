@@ -2,7 +2,9 @@ import { Router } from 'express';
 import * as ctrl from './reports.controller.js';
 import { authenticate } from '../../middleware/auth.js';
 import { authorize } from '../../middleware/rbac.js';
+import { validate } from '../../middleware/validate.js';
 import { Role } from '../../utils/constants.js';
+import { revenueReportQuerySchema } from './reports.validation.js';
 
 const router = Router();
 
@@ -18,6 +20,23 @@ router.get(
   authenticate,
   authorize(Role.ADMIN, Role.CASHIER),
   ctrl.getRevenueReport,
+);
+
+// Revenue Report (2026-12-04): Admin + Cashier only; verified payments from dateFrom to dateTo, grouped by groupBy.
+router.get(
+  '/revenue-report',
+  authenticate,
+  authorize(Role.ADMIN, Role.CASHIER),
+  validate(revenueReportQuerySchema, 'query'),
+  ctrl.getRevenueReportOverview,
+);
+
+router.get(
+  '/revenue-report/pdf',
+  authenticate,
+  authorize(Role.ADMIN, Role.CASHIER),
+  validate(revenueReportQuerySchema, 'query'),
+  ctrl.downloadRevenueReportPdf,
 );
 
 router.get(

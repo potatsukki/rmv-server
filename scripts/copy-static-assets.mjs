@@ -11,6 +11,11 @@ const staticAssets = [
     source: path.join(rootDir, 'src', 'modules', 'maps', 'data', 'ncr-boundary.json'),
     target: path.join(rootDir, 'dist', 'modules', 'maps', 'data', 'ncr-boundary.json'),
   },
+  // Logo on the Revenue Report PDF (services/revenue-report-pdf.service.ts).
+  {
+    source: path.join(rootDir, 'src', 'assets', 'rmv-logo-256.png'),
+    target: path.join(rootDir, 'dist', 'assets', 'rmv-logo-256.png'),
+  },
 ];
 
 for (const asset of staticAssets) {

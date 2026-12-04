@@ -1,0 +1,238 @@
+import React from 'react';
+import { Document, Image, Page, StyleSheet, Text, View, type Styles } from '@react-pdf/renderer';
+import { formatInTimeZone } from 'date-fns-tz';
+import {
+  GROUP_BY_LABELS, formatMethod, formatReportDay,
+  type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
+} from '../modules/reports/revenue-report.js';
+import type { TransactionType } from '../modules/payments/transactions.service.js';
+
+/**
+ * Revenue Report PDF (2026-12-04), laid out like the user's sample: title, date range and Group By on
+ * the left, the logo on the right, a gray "Verified Payments" bar, then per group a bold header, the
+ * column headers, the rows and a "... Totals" line. A4 landscape. ASCII text only, because the
+ * built-in Helvetica has no peso sign; amounts are in PHP.
+ */
+
+const TZ = 'Asia/Manila';
+
+export interface RevenueReportPdfData {
+  report: RevenueReport;
+  generatedBy: string;
+  generatedAt: Date;
+  /** data: URI of the RMV logo; the report prints without it when missing. */
+  logoSrc?: string | null;
+}
+
+const AMOUNT_COLUMNS: Array<{ type: TransactionType; label: string; width: number }> = [
+  { type: 'project_payment', label: 'Project Payment', width: 62 },
+  { type: 'design_fee', label: 'Shop Drawing', width: 56 },
+  { type: 'revision_fee', label: 'Revision Fee', width: 54 },
+  { type: 'ocular_fee', label: 'Ocular Fee', width: 54 },
+];
+const TOTAL_WIDTH = 64;
+// OR No. fits "RMV-2026-00010" with a gap; Method fits "Bank Transfer" on one line.
+const TEXT_COLUMNS = [
+  { label: 'Date', width: 56 },
+  { label: 'OR No.', width: 70 },
+  { label: 'Customer', width: 90 },
+  { label: 'Project / Appt.', width: 80 },
+  { label: 'Payment For', width: 147 },
+  { label: 'Method', width: 52 },
+];
+const TEXT_WIDTH = TEXT_COLUMNS.reduce((sum, column) => sum + column.width, 0);
+
+const money = (value: number) => value.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const plural = (count: number) => `${count} ${count === 1 ? 'payment' : 'payments'}`;
+// Wrap names and descriptions between words only ("Railings", not "Rail-ings"). Set per Text, so receipts and contracts keep theirs.
+const wholeWords = (word: string) => [word];
+
+const s = StyleSheet.create({
+  page: { paddingTop: 30, paddingBottom: 40, paddingHorizontal: 28, fontFamily: 'Helvetica', fontSize: 7.5, color: '#111' },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 },
+  title: { fontSize: 20, fontFamily: 'Helvetica-Bold', marginBottom: 4 },
+  meta: { fontSize: 11, marginBottom: 1.5 },
+  metaMuted: { fontSize: 8, color: '#555', marginTop: 3 },
+  brand: { alignItems: 'center', width: 190 },
+  logo: { width: 46, height: 46, marginBottom: 3 },
+  brandName: { fontSize: 9, fontFamily: 'Helvetica-Bold', color: '#222' },
+  brandDetail: { fontSize: 7, color: '#555', marginTop: 1 },
+  bar: { backgroundColor: '#d9d9d9', borderWidth: 0.6, borderColor: '#9a9a9a', paddingVertical: 4, marginBottom: 4 },
+  barText: { fontSize: 11, fontFamily: 'Helvetica-Bold', textAlign: 'center' },
+  groupTitle: { fontSize: 10, fontFamily: 'Helvetica-Bold', textDecoration: 'underline', marginTop: 9, marginBottom: 4 },
+  columnHeader: { flexDirection: 'row', borderBottomWidth: 0.8, borderBottomColor: '#222', paddingBottom: 2, marginBottom: 1 },
+  headCell: { fontFamily: 'Helvetica-Bold', fontSize: 7.5, paddingRight: 3 },
+  row: { flexDirection: 'row', paddingVertical: 2.2, borderBottomWidth: 0.3, borderBottomColor: '#e2e2e2' },
+  cell: { paddingRight: 3 },
+  muted: { color: '#8a8a8a' },
+  small: { fontSize: 6.5, color: '#555' },
+  right: { textAlign: 'right' },
+  totalsRow: { flexDirection: 'row', borderTopWidth: 0.9, borderTopColor: '#222', paddingTop: 2.5, marginTop: 1 },
+  bold: { fontFamily: 'Helvetica-Bold' },
+  grandRow: { flexDirection: 'row', borderTopWidth: 1.6, borderTopColor: '#111', paddingVertical: 4, marginTop: 12, backgroundColor: '#efefef' },
+  empty: { fontSize: 9, color: '#555', textAlign: 'center', paddingVertical: 14 },
+  note: { fontSize: 7.5, color: '#555', marginTop: 6 },
+  running: { position: 'absolute', top: 13, left: 28, right: 28, fontSize: 7, color: '#666' },
+  footer: {
+    position: 'absolute', bottom: 16, left: 28, right: 28, flexDirection: 'row', justifyContent: 'space-between',
+    borderTopWidth: 0.5, borderTopColor: '#bbb', paddingTop: 4, fontSize: 7, color: '#555',
+  },
+});
+
+function ColumnHeader() {
+  return (
+    <View style={s.columnHeader}>
+      {TEXT_COLUMNS.map((column) => <Text key={column.label} style={[s.headCell, { width: column.width }]}>{column.label}</Text>)}
+      {AMOUNT_COLUMNS.map((column) => <Text key={column.type} style={[s.headCell, s.right, { width: column.width }]}>{column.label}</Text>)}
+      <Text style={[s.headCell, s.right, { width: TOTAL_WIDTH }]}>Total Rev</Text>
+    </View>
+  );
+}
+
+function Row({ row }: { row: RevenueRow }) {
+  return (
+    <View style={s.row} wrap={false}>
+      <View style={[s.cell, { width: TEXT_COLUMNS[0]!.width }]}>
+        <Text>{formatInTimeZone(new Date(row.receivedAt), TZ, 'MM/dd/yyyy')}</Text>
+        <Text style={s.small}>{formatInTimeZone(new Date(row.receivedAt), TZ, 'h:mm a')}</Text>
+      </View>
+      <Text style={[s.cell, { width: TEXT_COLUMNS[1]!.width }]}>{row.receiptNumber || '-'}</Text>
+      <Text style={[s.cell, { width: TEXT_COLUMNS[2]!.width }]} hyphenationCallback={wholeWords}>{row.customerName}</Text>
+      <Text style={[s.cell, { width: TEXT_COLUMNS[3]!.width }]}>{row.projectNumber || row.appointmentNumber || '-'}</Text>
+      <Text style={[s.cell, { width: TEXT_COLUMNS[4]!.width }]} hyphenationCallback={wholeWords}>{row.description}</Text>
+      <Text style={[s.cell, { width: TEXT_COLUMNS[5]!.width }]} hyphenationCallback={wholeWords}>{formatMethod(row.method)}</Text>
+      {AMOUNT_COLUMNS.map((column) => (
+        <Text key={column.type} style={[s.cell, s.right, { width: column.width }, row.type === column.type ? {} : s.muted]}>
+          {money(row.type === column.type ? row.amount : 0)}
+        </Text>
+      ))}
+      <Text style={[s.cell, s.right, s.bold, { width: TOTAL_WIDTH }]}>{money(row.amount)}</Text>
+    </View>
+  );
+}
+
+function TotalsRow({ label, totals, style }: { label: string; totals: RevenueTotals; style: Styles[string] }) {
+  return (
+    <View style={style} wrap={false}>
+      <Text style={[s.cell, s.bold, s.right, { width: TEXT_WIDTH, paddingRight: 8 }]}>{label}</Text>
+      {AMOUNT_COLUMNS.map((column) => (
+        <Text key={column.type} style={[s.cell, s.bold, s.right, { width: column.width }]}>{money(totals.byType[column.type] ?? 0)}</Text>
+      ))}
+      <Text style={[s.cell, s.bold, s.right, { width: TOTAL_WIDTH }]}>{money(totals.revenue)}</Text>
+    </View>
+  );
+}
+
+/**
+ * One group: its title, column header, rows and Totals. The title and header keep the first row, and the
+ * last row keeps the Totals (and, for the last group, the Grand Total), so none sits alone on a page.
+ * When the rows run onto more pages, each of those pages repeats "<group> (continued)" and the header.
+ */
+function GroupSection({ group, startPages, trailing }: { group: RevenueGroup; startPages: Map<string, number>; trailing?: React.ReactNode }) {
+  const [first, ...rest] = group.rows;
+  const last = rest.at(-1);
+  const totals = <TotalsRow label={`${group.label} Totals (${plural(group.totals.count)})`} totals={group.totals} style={s.totalsRow} />;
+  return (
+    <View>
+      <View wrap={false}>
+        <Text
+          style={s.groupTitle}
+          // Called again for each page while the PDF is paged; the last call is the page the group starts on.
+          render={({ pageNumber }) => {
+            startPages.set(group.key, pageNumber);
+            return group.label;
+          }}
+        />
+        <ColumnHeader />
+        {first ? <Row row={first} /> : null}
+        {last ? null : totals}
+        {last ? null : trailing}
+      </View>
+      {/* A fixed child is copied onto every page the group runs onto; it shows only after the first. */}
+      <View
+        fixed
+        render={({ pageNumber }) => (pageNumber > (startPages.get(group.key) ?? pageNumber) ? (
+          <View>
+            <Text style={s.groupTitle}>{group.label} (continued)</Text>
+            <ColumnHeader />
+          </View>
+        ) : null)}
+      />
+      {rest.slice(0, -1).map((row) => <Row key={`${row.source}-${row.id}`} row={row} />)}
+      {last ? (
+        <View wrap={false}>
+          <Row row={last} />
+          {totals}
+          {trailing}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) {
+  const { report } = data;
+  const range = `${formatReportDay(report.dateFrom)} - ${formatReportDay(report.dateTo)}`;
+  const groupBy = GROUP_BY_LABELS[report.groupBy];
+  const generatedAt = formatInTimeZone(data.generatedAt, TZ, 'MMM d, yyyy, h:mm a');
+  // Page each group starts on, filled in while the PDF is paged (see GroupSection).
+  const startPages = new Map<string, number>();
+  const grandTotal = <TotalsRow label={`Grand Total (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />;
+
+  return (
+    <Document title={`Revenue Report ${range}`} author="RMV Stainless Steel Fabrication" subject="Revenue Report">
+      <Page size="A4" orientation="landscape" style={s.page}>
+        <Text
+          style={s.running}
+          fixed
+          render={({ pageNumber }) => (pageNumber > 1 ? `Revenue Report  |  Date range: ${range}  |  Group By: ${groupBy}  (continued)` : '')}
+        />
+
+        <View style={s.header}>
+          <View>
+            <Text style={s.title}>Revenue Report</Text>
+            <Text style={s.meta}>Date range: {range}</Text>
+            <Text style={s.meta}>Group By: {groupBy}</Text>
+            <Text style={s.metaMuted}>Amounts in PHP  |  Verified payments only, by the date received</Text>
+          </View>
+          <View style={s.brand}>
+            {data.logoSrc ? <Image src={data.logoSrc} style={s.logo} /> : null}
+            <Text style={s.brandName}>RMV Stainless Steel Fabrication</Text>
+            <Text style={s.brandDetail}>BIR Village, Novaliches, Quezon City</Text>
+          </View>
+        </View>
+
+        <View style={s.bar}>
+          <Text style={s.barText}>Verified Payments</Text>
+        </View>
+
+        {report.groups.length === 0 ? (
+          <>
+            <Text style={s.empty}>No verified payments in this date range.</Text>
+            {grandTotal}
+          </>
+        ) : null}
+
+        {report.groups.map((group, index) => (
+          <GroupSection
+            key={group.key}
+            group={group}
+            startPages={startPages}
+            trailing={index === report.groups.length - 1 ? grandTotal : undefined}
+          />
+        ))}
+
+        {report.rowLimitReached ? (
+          <Text style={s.note}>
+            Showing the first {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
+          </Text>
+        ) : null}
+
+        <View style={s.footer} fixed>
+          <Text>Generated by {data.generatedBy} on {generatedAt}</Text>
+          <Text render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`} />
+        </View>
+      </Page>
+    </Document>
+  );
+}

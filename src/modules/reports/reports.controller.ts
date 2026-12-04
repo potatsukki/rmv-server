@@ -1,6 +1,10 @@
 import type { Request, Response } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import * as reportsService from './reports.service.js';
+import * as revenueReportService from './revenue-report.service.js';
+import { revenueReportQuerySchema } from './reports.validation.js';
+import { revenueReportFileName } from './revenue-report.js';
+import { generateRevenueReportPdf } from '../../services/revenue-report-pdf.service.js';
 import { getConfigValue } from '../config/config.service.js';
 import { AppError } from '../../utils/appError.js';
 
@@ -14,6 +18,26 @@ export const getDashboardSummary = asyncHandler(async (req: Request, res: Respon
 export const getRevenueReport = asyncHandler(async (req: Request, res: Response) => {
   const data = await reportsService.getRevenueReport(req.query as any);
   res.json({ success: true, data });
+});
+
+// Revenue Report (Admin + Cashier): the on-screen overview and the same report as a PDF.
+export const getRevenueReportOverview = asyncHandler(async (req: Request, res: Response) => {
+  const query = revenueReportQuerySchema.parse(req.query);
+  const data = await revenueReportService.getRevenueReport(query);
+  res.json({ success: true, data });
+});
+
+export const downloadRevenueReportPdf = asyncHandler(async (req: Request, res: Response) => {
+  const query = revenueReportQuerySchema.parse(req.query);
+  const [report, generatedBy] = await Promise.all([
+    revenueReportService.getRevenueReport(query),
+    revenueReportService.describeReportAuthor(req.userId, req.userRoles),
+  ]);
+  const pdf = await generateRevenueReportPdf({ report, generatedBy, generatedAt: new Date() });
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${revenueReportFileName(query)}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(pdf);
 });
 
 export const getPaymentStageReport = asyncHandler(async (req: Request, res: Response) => {

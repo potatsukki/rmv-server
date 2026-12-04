@@ -1,0 +1,24 @@
+import { z } from 'zod';
+import { REVENUE_GROUP_BY, REVENUE_REPORT_MAX_DAYS, daysBetween, isCalendarDay } from './revenue-report.js';
+
+const reportDay = z.string().refine(isCalendarDay, 'Use a real date as YYYY-MM-DD');
+// The range checks only judge two valid days; a bad day already has its own message.
+const validDays = (query: { dateFrom?: string; dateTo?: string }) =>
+  isCalendarDay(String(query.dateFrom)) && isCalendarDay(String(query.dateTo));
+
+// ── Admin/Cashier: Revenue Report (GET /reports/revenue-report and /pdf) ──
+export const revenueReportQuerySchema = z.object({
+  dateFrom: reportDay,
+  dateTo: reportDay,
+  groupBy: z.enum(REVENUE_GROUP_BY).default('day'),
+})
+  .refine((query) => !validDays(query) || query.dateFrom <= query.dateTo, {
+    message: 'The From date must be on or before the To date',
+    path: ['dateTo'],
+  })
+  .refine((query) => !validDays(query) || daysBetween(query.dateFrom, query.dateTo) <= REVENUE_REPORT_MAX_DAYS, {
+    message: 'Choose a date range of 10 years or less',
+    path: ['dateTo'],
+  });
+
+export type RevenueReportQuery = z.infer<typeof revenueReportQuerySchema>;

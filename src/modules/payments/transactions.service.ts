@@ -77,10 +77,10 @@ export function classifyPaymentType(payment: { bookingId?: unknown; stageId?: st
   return 'project_payment';
 }
 
-const fullName = (person: any) => (person && typeof person === 'object'
+export const fullName = (person: any) => (person && typeof person === 'object'
   ? `${String(person.firstName || '').trim()} ${String(person.lastName || '').trim()}`.trim()
   : '');
-const idOf = (value: any) => (value && typeof value === 'object' && value._id ? String(value._id) : value ? String(value) : undefined);
+export const idOf = (value: any) => (value && typeof value === 'object' && value._id ? String(value._id) : value ? String(value) : undefined);
 const toIso = (value: unknown) => (value ? new Date(value as string | Date).toISOString() : undefined);
 
 function createdAtRange(query: TransactionQuery) {
@@ -91,7 +91,8 @@ function createdAtRange(query: TransactionQuery) {
   return range;
 }
 
-async function loadStageLabels(projectIds: string[]) {
+/** Stage labels ("Down Payment", …) by stageId, for the project payments in a list. */
+export async function loadStageLabels(projectIds: string[]) {
   const labels = new Map<string, string>();
   if (!projectIds.length) return labels;
   const plans = await PaymentPlan.find({ projectId: { $in: projectIds } }).select('stages.stageId stages.label').lean();
@@ -101,7 +102,18 @@ async function loadStageLabels(projectIds: string[]) {
   return labels;
 }
 
-function paymentToRow(payment: any, stageLabels: Map<string, string>): TransactionRow {
+/** Payments with everything a row needs: customer, project, booking and who handled them. */
+export function findTransactionPayments(filter: Record<string, unknown>) {
+  return Payment.find(filter)
+    .populate('customerId', 'firstName lastName')
+    .populate({ path: 'projectId', select: 'title projectNumber customerId', populate: { path: 'customerId', select: 'firstName lastName' } })
+    .populate('bookingId', 'appointmentNumber serviceTypes date')
+    .populate('verifiedBy', 'firstName lastName')
+    .populate('rejectedBy', 'firstName lastName')
+    .lean();
+}
+
+export function paymentToRow(payment: any, stageLabels: Map<string, string>): TransactionRow {
   const type = classifyPaymentType(payment);
   const project = payment.projectId && typeof payment.projectId === 'object' ? payment.projectId : null;
   const booking = payment.bookingId && typeof payment.bookingId === 'object' ? payment.bookingId : null;
@@ -138,7 +150,8 @@ function paymentToRow(payment: any, stageLabels: Map<string, string>): Transacti
   };
 }
 
-function legacyOcularToRow(appointment: any): TransactionRow {
+/** An ocular fee recorded only on its appointment (no Payment document). */
+export function legacyOcularToRow(appointment: any): TransactionRow {
   const status: TransactionStatus = appointment.ocularFeePaid
     ? 'verified'
     : normalizeTransactionStatus(appointment.ocularFeeStatus);
@@ -208,13 +221,7 @@ export async function listTransactionRows(query: TransactionQuery): Promise<Tran
 
   const wantsOcular = !query.type || query.type === 'ocular_fee';
   const [payments, bookingIdsWithPayment] = await Promise.all([
-    Payment.find(paymentFilter)
-      .populate('customerId', 'firstName lastName')
-      .populate({ path: 'projectId', select: 'title projectNumber customerId', populate: { path: 'customerId', select: 'firstName lastName' } })
-      .populate('bookingId', 'appointmentNumber serviceTypes date')
-      .populate('verifiedBy', 'firstName lastName')
-      .populate('rejectedBy', 'firstName lastName')
-      .lean(),
+    findTransactionPayments(paymentFilter),
     wantsOcular ? Payment.distinct('bookingId', { bookingId: { $exists: true, $ne: null } }) : Promise.resolve([]),
   ]);
 
@@ -263,7 +270,7 @@ export async function listTransactions(query: TransactionQuery) {
   };
 }
 
-const TYPE_LABELS: Record<TransactionType, string> = {
+export const TYPE_LABELS: Record<TransactionType, string> = {
   project_payment: 'Project Payment',
   design_fee: 'Shop Drawing',
   revision_fee: 'Revision Fee',
