@@ -62,7 +62,7 @@ const s = StyleSheet.create({
   metaMuted: { fontSize: 8, color: '#555', marginTop: 3 },
   brand: { alignItems: 'center', width: 144 },
   // rmv-report-logo.png is 800 x 307 (RMV + "STAINLESS STEEL FABRICATION"); keep that shape.
-  logo: { width: 144, height: 55.26 },
+  logo: { width: 132, height: 50.655 },
   address: { fontSize: 8, marginTop: 3, textAlign: 'center' },
   groupTitle: { fontSize: 10, fontFamily: 'Helvetica-Bold', textDecoration: 'underline', marginTop: 9, marginBottom: 4 },
   columnHeader: { flexDirection: 'row', borderBottomWidth: 0.8, borderBottomColor: '#222', paddingBottom: 2, marginBottom: 1 },
