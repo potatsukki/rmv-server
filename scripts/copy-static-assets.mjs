@@ -13,8 +13,8 @@ const staticAssets = [
   },
   // Logo on the Revenue Report PDF (services/revenue-report-pdf.service.ts).
   {
-    source: path.join(rootDir, 'src', 'assets', 'rmv-logo-256.png'),
-    target: path.join(rootDir, 'dist', 'assets', 'rmv-logo-256.png'),
+    source: path.join(rootDir, 'src', 'assets', 'rmv-report-logo.png'),
+    target: path.join(rootDir, 'dist', 'assets', 'rmv-report-logo.png'),
   },
 ];
 
