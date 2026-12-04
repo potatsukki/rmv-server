@@ -62,9 +62,10 @@ function formatManilaTime(date: Date): string {
 }
 
 /**
- * A no-show is recorded on the appointment date itself, once the grace period after the
- * scheduled time has passed (Manila time): never before the customer could be late, and never
- * on another day. Always enforced; APPOINTMENT_DAY_CHECK_BYPASSED does not apply here.
+ * A manual no-show is recorded from the scheduled time (Manila time), while the consultation is
+ * under way, and on any later day while it is still open without a check-in (the automatic
+ * no-show only closes the current day's consultations). Never before the scheduled time.
+ * Always enforced; APPOINTMENT_DAY_CHECK_BYPASSED does not apply here.
  */
 export function assertNoShowAllowed(
   appointmentDate: string | undefined | null,
@@ -76,20 +77,12 @@ export function assertNoShowAllowed(
   if (Number.isNaN(start.getTime())) {
     throw AppError.badRequest('This appointment has no scheduled date and time.', ErrorCode.VALIDATION_ERROR);
   }
-  const opensAt = new Date(start.getTime() + NO_SHOW_GRACE_MINUTES * 60 * 1000);
-  const todayManila = format(toZonedTime(now, TZ), 'yyyy-MM-dd');
-
-  if (todayManila !== day) {
+  if (now < start) {
+    const todayManila = format(toZonedTime(now, TZ), 'yyyy-MM-dd');
     throw AppError.badRequest(
       todayManila < day
-        ? `A no-show can only be recorded on the appointment date (${day}), from ${formatManilaTime(opensAt)}.`
-        : `A no-show can only be recorded on the appointment date (${day}). That day has passed.`,
-      ErrorCode.VALIDATION_ERROR,
-    );
-  }
-  if (now < opensAt) {
-    throw AppError.badRequest(
-      `A no-show can be recorded from ${formatManilaTime(opensAt)}, ${NO_SHOW_GRACE_MINUTES} minutes after the scheduled time.`,
+        ? `A no-show can be recorded from ${formatManilaTime(start)} on ${day}, the scheduled time.`
+        : `A no-show can be recorded from ${formatManilaTime(start)}, the scheduled time.`,
       ErrorCode.VALIDATION_ERROR,
     );
   }

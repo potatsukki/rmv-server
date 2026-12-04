@@ -118,16 +118,16 @@ describe.runIf(Boolean(MONGO_URI))('consultation No Show timing on a real databa
     }
   });
 
-  it('no check-in: the sales staff can mark No Show from 9:15:00, not at 9:14:59', async () => {
+  it('no check-in: the sales staff can mark No Show from 9:00:00 (QA 2026-12-04), not at 8:59:59', async () => {
     const id = await nineAmConsultation();
+
+    vi.setSystemTime(at('08:59:59'));
+    await expect(updateConsultationAttendance(id, { action: 'no_show', notes: 'Did not arrive' }, salesId, [Role.SALES_STAFF]))
+      .rejects.toThrow(/from 9:00 AM, the scheduled time/);
+
     vi.setSystemTime(at('09:00:00'));
     await processAutomatedConsultationAttendance(new Date());
-
-    vi.setSystemTime(at('09:14:59'));
-    await expect(updateConsultationAttendance(id, { action: 'no_show', notes: 'Did not arrive' }, salesId, [Role.SALES_STAFF]))
-      .rejects.toThrow(/from 9:15 AM/);
-
-    vi.setSystemTime(at('09:15:00'));
+    vi.setSystemTime(at('09:05:00'));
     await updateConsultationAttendance(id, { action: 'no_show', notes: 'Did not arrive' }, salesId, [Role.SALES_STAFF]);
 
     expect(await Appointment.findById(id).lean()).toMatchObject({
@@ -138,8 +138,46 @@ describe.runIf(Boolean(MONGO_URI))('consultation No Show timing on a real databa
     // Everyone affected except the sales staff who recorded it.
     expect(notifications.map((notification) => String(notification.userId)).sort()).toEqual([agentId, customerId].sort());
     for (const notification of notifications) {
-      expect(notification.createdAt.toISOString()).toBe(at('09:15:00').toISOString());
+      expect(notification.createdAt.toISOString()).toBe(at('09:05:00').toISOString());
     }
+    // Already closed: the automatic job at 9:15 leaves it alone.
+    vi.setSystemTime(at('09:15:00'));
+    await expect(processAutomaticConsultationNoShows(new Date())).resolves.toBe(0);
+  });
+
+  it('a consultation left open past its date (QA screenshot, Dec 3 seen on Dec 4): Admin can still mark No Show', async () => {
+    const id = await nineAmConsultation();
+    const adminId = await createUser('admin01@example.test', [Role.ADMIN]);
+    vi.setSystemTime(at('09:00:00'));
+    await processAutomatedConsultationAttendance(new Date());
+
+    // The next day: the automatic job only closes the current day's consultations.
+    vi.setSystemTime(new Date('2026-11-26T09:30:00+08:00'));
+    await expect(processAutomaticConsultationNoShows(new Date())).resolves.toBe(0);
+    await updateConsultationAttendance(id, { action: 'no_show', notes: 'Did not arrive' }, adminId, [Role.ADMIN]);
+
+    expect(await Appointment.findById(id).lean()).toMatchObject({
+      status: AppointmentStatus.COMPLETED,
+      attendanceStatus: AppointmentAttendanceStatus.NO_SHOW,
+    });
+  });
+
+  it('no check-in: Customer Declined is refused; after Check In it is allowed', async () => {
+    const id = await nineAmConsultation();
+    vi.setSystemTime(at('09:00:00'));
+    await processAutomatedConsultationAttendance(new Date());
+
+    vi.setSystemTime(at('09:05:00'));
+    await expect(updateConsultationAttendance(id, { action: 'customer_declined', notes: 'Not proceeding' }, salesId, [Role.SALES_STAFF]))
+      .rejects.toThrow(/Check in the customer first/);
+    expect((await Appointment.findById(id).lean())?.status).toBe(AppointmentStatus.CONFIRMED);
+
+    await updateConsultationAttendance(id, { action: 'check_in' }, salesId, [Role.SALES_STAFF]);
+    await updateConsultationAttendance(id, { action: 'customer_declined', notes: 'Not proceeding' }, salesId, [Role.SALES_STAFF]);
+    expect(await Appointment.findById(id).lean()).toMatchObject({
+      status: AppointmentStatus.COMPLETED,
+      attendanceStatus: AppointmentAttendanceStatus.CUSTOMER_DECLINED,
+    });
   });
 
   it('checked in at 9:05: never closed as No Show, and the No Show button is refused', async () => {
