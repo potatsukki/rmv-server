@@ -15,6 +15,7 @@ import { getProjectPaymentDue } from '../payments/payment-due.js';
 import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-status-groups.js';
 import { countPendingReportGroupsForSalesStaff } from '../visit-reports/visit-reports.service.js';
 import { countCashToReceive, countUnresolvedDiscrepancies } from '../cash/cash-scope.js';
+import { MAX_REPORTABLE_PAYMENT_AMOUNT } from './revenue-report.js';
 
 type LifecycleEscalationProfile = {
   ownerTeam: string;
@@ -359,8 +360,6 @@ export async function acknowledgeLifecycleMismatchHotspot(
 }
 
 // ── Revenue Report (Admin + Cashier) ──
-
-const MAX_REPORTABLE_PAYMENT_AMOUNT = 999_999_999;
 
 export async function getRevenueReport(query: {
   dateFrom?: string;
