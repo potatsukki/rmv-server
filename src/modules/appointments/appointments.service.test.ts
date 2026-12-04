@@ -1550,6 +1550,7 @@ describe('updateConsultationAttendance', () => {
       type: AppointmentType.OFFICE,
       status: AppointmentStatus.CONFIRMED,
       attendanceStatus: AppointmentAttendanceStatus.ON_TIME,
+      actualArrivalAt: new Date('2026-09-17T01:55:00.000Z'),
       salesStaffId: { toString: () => 'sales-1' },
     });
     mockAppointmentFindById.mockResolvedValueOnce(appointment);
@@ -1580,6 +1581,34 @@ describe('updateConsultationAttendance', () => {
     vi.useRealTimers();
   });
 
+  it('refuses Customer Declined before the customer checked in (Sales Staff and Admin)', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-17T05:05:00.000Z'));
+    for (const [actorId, roles] of [['sales-1', [Role.SALES_STAFF]], ['admin-1', [Role.ADMIN]]] as const) {
+      const appointment = createAppointment({
+        type: AppointmentType.OFFICE,
+        status: AppointmentStatus.CONFIRMED,
+        date: '2026-09-17',
+        slotCode: '13:00',
+        attendanceStatus: AppointmentAttendanceStatus.IN_PROGRESS,
+        salesStaffId: { toString: () => 'sales-1' },
+      });
+      mockAppointmentFindById.mockResolvedValueOnce(appointment);
+
+      await expect(updateConsultationAttendance(
+        'appointment-1',
+        { action: 'customer_declined', notes: 'Customer decided not to proceed' },
+        actorId,
+        [...roles],
+      )).rejects.toThrow('Check in the customer first');
+
+      expect(appointment.status).toBe(AppointmentStatus.CONFIRMED);
+      expect(appointment.attendanceStatus).toBe(AppointmentAttendanceStatus.IN_PROGRESS);
+      expect(appointment.save).not.toHaveBeenCalled();
+    }
+    vi.useRealTimers();
+  });
+
   // A 1:00 PM consultation on Sep 17, 2026 (Manila is UTC+8).
   const noShowAppointment = (overrides: Record<string, unknown> = {}) => createAppointment({
     type: AppointmentType.OFFICE,
@@ -1602,10 +1631,14 @@ describe('updateConsultationAttendance', () => {
     ).finally(() => vi.useRealTimers());
   };
 
-  it('records a no-show on the appointment date, 15 minutes after the scheduled time', async () => {
-    // 1:20 PM Manila: the consultation has already started automatically (In Progress).
+  it.each([
+    ['at the scheduled time', '2026-09-17T05:00:00.000Z'],
+    ['inside the 15-minute grace period', '2026-09-17T05:10:00.000Z'],
+    ['after the grace period', '2026-09-17T05:20:00.000Z'],
+    ['the day after, while still open without a check-in', '2026-09-18T05:20:00.000Z'],
+  ])('records a no-show %s', async (_when, isoTime) => {
     const appointment = noShowAppointment();
-    await markNoShowAt('2026-09-17T05:20:00.000Z', appointment);
+    await markNoShowAt(isoTime, appointment);
 
     expect(appointment.status).toBe(AppointmentStatus.COMPLETED);
     expect(appointment.attendanceStatus).toBe(AppointmentAttendanceStatus.NO_SHOW);
@@ -1613,10 +1646,9 @@ describe('updateConsultationAttendance', () => {
   });
 
   it.each([
-    ['before the scheduled time', '2026-09-17T03:30:00.000Z', 'from 1:15 PM'],
-    ['inside the 15-minute grace period', '2026-09-17T05:10:00.000Z', 'from 1:15 PM'],
-    ['the day before', '2026-09-16T05:20:00.000Z', 'only be recorded on the appointment date (2026-09-17)'],
-    ['the day after', '2026-09-18T05:20:00.000Z', 'That day has passed'],
+    ['before the scheduled time', '2026-09-17T03:30:00.000Z', 'from 1:00 PM, the scheduled time'],
+    ['one minute before the scheduled time', '2026-09-17T04:59:00.000Z', 'from 1:00 PM'],
+    ['the day before', '2026-09-16T05:20:00.000Z', 'from 1:00 PM on 2026-09-17'],
   ])('refuses a no-show %s', async (_when, isoTime, message) => {
     const appointment = noShowAppointment();
     await expect(markNoShowAt(isoTime, appointment)).rejects.toThrow(message);

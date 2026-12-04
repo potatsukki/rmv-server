@@ -2470,7 +2470,7 @@ export async function markNoShow(
   if (appointment.salesStaffId?.toString() !== actorId) {
     throw AppError.forbidden('Only the currently assigned sales staff can update this appointment');
   }
-  // Only on the appointment date, once the grace period after the scheduled time has passed.
+  // From the scheduled time (any later day too, while still open); never before it.
   assertNoShowAllowed(appointment.date, appointment.slotCode);
 
   const statusBeforeNoShow = appointment.status;
@@ -2552,7 +2552,7 @@ export async function updateConsultationAttendance(
     if (!input.notes?.trim()) {
       throw AppError.badRequest('No-show attendance requires notes', ErrorCode.VALIDATION_ERROR);
     }
-    // Only on the appointment date, once the grace period after the scheduled time has passed.
+    // From the scheduled time (any later day too, while still open); never before it.
     assertNoShowAllowed(appointment.date, appointment.slotCode);
     if (appointment.actualArrivalAt) {
       throw AppError.badRequest(
@@ -2605,6 +2605,13 @@ export async function updateConsultationAttendance(
   } else if (input.action === 'customer_declined') {
     if (!input.notes?.trim()) {
       throw AppError.badRequest('Customer declined attendance requires notes', ErrorCode.VALIDATION_ERROR);
+    }
+    // Only a customer who came (checked in) can decline; one who never arrived is a No Show.
+    if (!appointment.actualArrivalAt) {
+      throw AppError.badRequest(
+        'Check in the customer first. A customer who did not arrive is a No Show, not Customer Declined.',
+        ErrorCode.VALIDATION_ERROR,
+      );
     }
     nextStatus = AppointmentAttendanceStatus.CUSTOMER_DECLINED;
     // The consultation took place, so it stays on record as completed; the
