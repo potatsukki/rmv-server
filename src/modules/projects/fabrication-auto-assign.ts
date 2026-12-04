@@ -3,7 +3,6 @@ import { Payment, PaymentPlan, Project, User } from '../../models/index.js';
 import { AppError } from '../../utils/appError.js';
 import { PaymentStageStatus, ProjectStatus, StaffAvailabilityStatus } from '../../utils/constants.js';
 import { logger } from '../../utils/logger.js';
-import { deadlineTime } from './fabrication-deadline.js';
 import {
   announceReservedProjectStart, hasRequiredInitialFabricationPayment, paidAutoReservations, paidReservations, reconcileFabricationStart,
 } from './fabrication-start.js';
@@ -15,30 +14,35 @@ import {
 } from './projects.service.js';
 
 // Panel note 2026-11-27: "Project assigned to fabricator nearest the completion", automatically.
-// A paid project with no team gets a lead: someone free first, otherwise the fabricator whose
-// eligible project has the earliest deadline. Quality Check also qualifies regardless of date.
+// A paid project with no team gets a lead: someone free first, otherwise an eligible fabricator
+// (every item of their project at Quality Check) whose current project is the furthest along.
 // QA 2026-11-30: a team chosen by hand before the start is a reservation. Once paid, the project
 // waits for its lead and is that lead's next project, before anything in the general line.
-// 2026-12-02 ("nearest sa deadline", deadline = start + engineer working days): when nobody is
-// free, the project is reserved at once for the busy fabricator whose workshop project has the
-// nearest deadline. It starts at that deadline or Quality Check, or moves to someone free first.
+// 2026-12-02: when nobody is free, the project is reserved at once for a busy fabricator; it starts
+// once their project frees them, or moves to someone free first. 2026-12-04 (lifecycle only, no
+// due date): that busy fabricator is the one whose current project is the furthest along.
 
 type WorkloadMember = Awaited<ReturnType<typeof listFabricationStaffWorkload>>[number];
 
 const isAway = (member: WorkloadMember) => member.workloadStatus === 'on_leave' || member.workloadStatus === 'unavailable';
 
-const isTeamProject = (project: WorkloadMember['activeProjects'][number]) => project.roles.some((role) => role !== 'delivery_crew');
-
-function fromProject(project: WorkloadMember['activeProjects'][number] | undefined) {
-  return { _id: project?._id ?? '', projectNumber: project?.projectNumber, title: project?.title, stage: project?.currentStage ?? null, estimatedCompletionDate: project?.estimatedCompletionDate ?? null };
+function fromMember(member: WorkloadMember) {
+  const project = member.activeProjects.find((item) => item._id === member.currentProjectId);
+  return {
+    _id: project?._id ?? '',
+    projectNumber: project?.projectNumber,
+    title: project?.title,
+    stage: project?.currentStage ?? null,
+    progressPercent: member.progressPercent ?? null,
+  };
 }
 
 /**
- * The next lead from the workload list (already sorted free → nearest completion → busy by deadline
- * → away): the first person not on leave / unavailable whose team projects all qualify by deadline
- * or QC and who has no paid reservation waiting for them (that one is their next project).
- * `allowBusy` (a paid project nobody free can take): otherwise the busy one whose workshop project
- * has the nearest deadline (undated last); the project is reserved for them.
+ * The next lead from the workload list (already sorted free → eligible furthest along → busy
+ * furthest along → away): the first person not on leave / unavailable whose team projects all
+ * reached Quality Check (every item) and who has no paid reservation waiting for them (that one is
+ * their next project). `allowBusy` (a paid project nobody free can take): otherwise the busy one
+ * whose current project is the furthest along; the project is reserved for them.
  */
 export function pickAutoAssignLead(
   staff: WorkloadMember[],
@@ -49,18 +53,10 @@ export function pickAutoAssignLead(
   if (!member) {
     const busy = options.allowBusy ? candidates[0] : undefined;
     if (!busy) return null;
-    // The workshop project holding them: the latest deadline among those not yet eligible.
-    const holding = busy.activeProjects
-      .filter((project) => !project.nearCompletion && isTeamProject(project))
-      .sort((a, b) => deadlineTime(b.estimatedCompletionDate) - deadlineTime(a.estimatedCompletionDate))[0];
-    return { member: busy, reason: { kind: 'nearest_deadline', fromProject: fromProject(holding) } };
+    return { member: busy, reason: { kind: 'furthest_along', fromProject: fromMember(busy) } };
   }
   if (member.teamStatus === 'free') return { member, reason: { kind: 'free' } };
-
-  const from = member.activeProjects
-    .filter((project) => project.nearCompletion && isTeamProject(project))
-    .sort((a, b) => deadlineTime(a.estimatedCompletionDate) - deadlineTime(b.estimatedCompletionDate))[0];
-  return { member, reason: { kind: 'nearest_completion', fromProject: fromProject(from) } };
+  return { member, reason: { kind: 'nearest_completion', fromProject: fromMember(member) } };
 }
 
 /**
@@ -148,7 +144,7 @@ export async function startReadyReservations(trigger: string): Promise<number> {
 
 /**
  * Paid projects the system reserved for a busy lead, oldest first, go to someone who became free
- * (or reached a deadline / QC) first. Their old lead is still in the workshop at this point:
+ * (or whose items all reached QC) first. Their old lead is still in the workshop at this point:
  * startReadyReservations just ran and started the ones whose lead is free.
  */
 export async function moveAutoReservationsToFreeLeads(trigger: string): Promise<number> {
@@ -206,7 +202,7 @@ export async function autoAssignWaitingFabricationProjects(trigger: string): Pro
 
 // ── Where a project waiting for a fabricator stands (the engineer's / admin's waiting card) ──
 
-/** The workshop project a busy fabricator is on: its stage and target finish. */
+/** The workshop project a busy fabricator is on: its slowest stage and how far it is overall. */
 export interface QueueBlockingProject {
   projectId: string;
   projectNumber?: string;
@@ -214,6 +210,8 @@ export interface QueueBlockingProject {
   currentStage: string | null;
   stageIndex: number;
   stageCount: number;
+  /** All items together; 100 only when every item is Done. */
+  progressPercent: number;
   estimatedCompletionDate: Date | string | null;
 }
 
@@ -250,6 +248,7 @@ function workshopProjectOf(member: WorkloadMember | undefined): QueueBlockingPro
     currentStage: project.currentStage ?? null,
     stageIndex: project.stageIndex,
     stageCount: project.stageCount,
+    progressPercent: project.averagePercent,
     estimatedCompletionDate: project.estimatedCompletionDate ?? null,
   } : null;
 }

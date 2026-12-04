@@ -6,7 +6,6 @@ vi.mock('../../models/Blueprint.js', () => ({ Blueprint: { find: mocks.blueprint
 vi.mock('../../utils/logger.js', () => ({ logger: { info: vi.fn(), error: mocks.loggerError } }));
 
 import { addWorkingDays, applyTargetFinishDate, getProjectWorkingDays, getProjectTargetFinishDate } from './target-finish.js';
-import { deadlineReached } from './fabrication-deadline.js';
 
 function blueprints(value: object[]) {
   mocks.blueprintFind.mockReturnValue({
@@ -66,10 +65,6 @@ describe('applyTargetFinishDate', () => {
     await applyTargetFinishDate(project, new Date('2026-11-30T02:00:00Z'));
     expect(manilaDate(project.estimatedCompletionDate!)).toBe(expected);
     expect(project.estimatedCompletionDate!.toISOString()).toContain('T09:00:00.000Z');
-    if (estimatedDuration === '2 Weeks') {
-      expect(deadlineReached(project.estimatedCompletionDate, new Date('2026-12-11T02:00:00Z'))).toBe(false);
-      expect(deadlineReached(project.estimatedCompletionDate, new Date('2026-12-13T16:00:00Z'))).toBe(true);
-    }
   });
 
   it('counts weeks as calendar weeks, including a Sunday fabrication start', async () => {

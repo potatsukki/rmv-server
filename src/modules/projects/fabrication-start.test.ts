@@ -77,7 +77,7 @@ describe('verified downpayment on a project without a team (panel note 2026-11-2
     const [recipients, , title, message] = vi.mocked(notifyUsers).mock.calls[0]!;
     expect(recipients).toEqual(['engineer-1']);
     expect(title).toBe('Waiting for a Fabricator');
-    expect(message).toContain('when a fabricator is free or their project reaches its target completion date or reaches Quality Check');
+    expect(message).toContain('when a fabricator is free or every item of their project reaches Quality Check');
   });
 
   it('still sends the waiting notices when the auto-assign itself fails', async () => {
@@ -133,8 +133,8 @@ describe('verified downpayment on a reserved project', () => {
     expect(mocks.lockFabricators).toHaveBeenCalledWith({ held: [] }, ['andrew', 'cy', 'dee'], 'andrew');
     expect(titles()).toEqual(['andrew:Reserved Project Paid', 'customer-1:Fabrication Scheduled', 'engineer-1:Waiting for the Reserved Fabricator']);
     const leadNotice = vi.mocked(createAndSendNotification).mock.calls[0]!;
-    expect(leadNotice[3]).toBe('The required payment for PRJ-2026-00003 "Railings" is verified. It is your next project and starts automatically when PRJ-2026-00001 reaches its target completion date or reaches Quality Check.');
-    expect(vi.mocked(notifyUsers).mock.calls[0]![3]).toContain('Andrew Cruz starts it as soon as PRJ-2026-00001 reaches its target completion date or reaches Quality Check');
+    expect(leadNotice[3]).toBe('The required payment for PRJ-2026-00003 "Railings" is verified. It is your next project and starts automatically when every item of PRJ-2026-00001 reaches Quality Check.');
+    expect(vi.mocked(notifyUsers).mock.calls[0]![3]).toContain('Andrew Cruz starts it as soon as every item of PRJ-2026-00001 reaches Quality Check');
     expect(mocks.autoAssign).not.toHaveBeenCalled(); // never handed to someone else
     expect(emitFabricationTeamChanged).toHaveBeenCalled();
   });

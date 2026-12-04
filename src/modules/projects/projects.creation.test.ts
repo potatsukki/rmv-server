@@ -1002,10 +1002,12 @@ describe('assignFabricationStaff', () => {
 
     expect(result).toBe(saved);
     expect(result).toMatchObject({ status: ProjectStatus.PAYMENT_PENDING, fabricationLeadId: leadId, fabricationAssistantIds: assistantIds });
-    // Saved only if nobody set a team meanwhile; a person chose it, so it is not the system's pick.
+    // Saved only if nobody set a team meanwhile and it did not start meanwhile; a person chose it,
+    // so it is not the system's pick.
     const [filter, update] = mocks.projectFindOneAndUpdate.mock.calls[0]!;
     expect(filter).toEqual({
       _id: project._id,
+      status: ProjectStatus.PAYMENT_PENDING,
       fabricationLeadId: null,
       $or: [{ fabricationAssistantIds: { $size: 0 } }, { fabricationAssistantIds: { $exists: false } }],
     });
@@ -1053,7 +1055,7 @@ describe('assignFabricationStaff', () => {
     expect(scheduling.assertFabricatorsFree).toHaveBeenCalledWith('project-1', [newcomer]);
     expect(scheduling.acquireStaffLock).toHaveBeenCalledTimes(1);
     expect(mocks.projectFindOneAndUpdate.mock.calls[0]![0]).toEqual({
-      _id: 'project-1', fabricationLeadId: leadId, fabricationAssistantIds: [assistantIds[0]],
+      _id: 'project-1', status: ProjectStatus.FABRICATION, fabricationLeadId: leadId, fabricationAssistantIds: [assistantIds[0]],
     });
   });
 
@@ -1786,7 +1788,7 @@ describe('listFabricationStaffWorkload', () => {
     expect(staff.map((member) => member.hasPaidReservation)).toEqual([false, false, false]);
   });
 
-  it('lists free fabricators first, then the busy ones who finish soonest', async () => {
+  it('lists free fabricators first, then the eligible ones, then the busy ones furthest along', async () => {
     mocks.userFind.mockReturnValue(leanChain([
       { _id: 'ana', firstName: 'Ana', lastName: 'A' },
       { _id: 'ben', firstName: 'Ben', lastName: 'B' },
@@ -1808,7 +1810,7 @@ describe('listFabricationStaffWorkload', () => {
     const staff = await listFabricationStaffWorkload();
 
     // Free for workshop work (Dee is only on a delivery crew, Eve only has a reservation), then Ben
-    // whose project reached Quality Check, then the busy ones by soonest finish, then no date.
+    // whose project reached Quality Check, then the busy ones furthest along (Ana cutting, Cy not started).
     expect(staff.map((member) => member._id)).toEqual(['dee', 'eve', 'ben', 'ana', 'cy']);
     expect(staff.map((member) => member.teamStatus)).toEqual(['free', 'free', 'finishing', 'busy', 'busy']);
     expect(staff[2]!.activeProjects[0]).toMatchObject({ currentStage: 'quality_check', stageIndex: 6, stageCount: 8, progressPercent: 75, nearCompletion: true });
@@ -1822,25 +1824,64 @@ describe('listFabricationStaffWorkload', () => {
     });
   });
 
-  it('lists eligible fabricators by earliest deadline before progress or stage', async () => {
+  it('lists eligible fabricators by how far their current project is, never by its target date', async () => {
     mocks.userFind.mockReturnValue(leanChain([
       { _id: 'qc', firstName: 'Ana', lastName: 'QC' },
       { _id: 'rfd', firstName: 'Ben', lastName: 'Delivery' },
       { _id: 'weld', firstName: 'Cy', lastName: 'Welding' },
+      { _id: 'cut', firstName: 'Dee', lastName: 'Cutting' },
     ]));
     const shop = { status: ProjectStatus.FABRICATION, deliveryType: DeliveryType.SHOP_FABRICATED, fabricationAssistantIds: [], deliveryCrewIds: [] };
     mocks.projectFind.mockImplementation(projectsByStatus([
       { _id: 'p-qc', projectNumber: 'PRJ-1', ...shop, fabricationLeadId: 'qc', estimatedCompletionDate: new Date('2026-11-29') },
       { _id: 'p-rfd', projectNumber: 'PRJ-2', ...shop, fabricationLeadId: 'rfd', estimatedCompletionDate: new Date('2026-12-05') },
-      { _id: 'p-weld', projectNumber: 'PRJ-3', ...shop, fabricationLeadId: 'weld', estimatedCompletionDate: new Date('2026-11-28') },
+      // Target date already passed: still locked until it reaches Quality Check (QA 2026-12-04).
+      { _id: 'p-weld', projectNumber: 'PRJ-3', ...shop, fabricationLeadId: 'weld', estimatedCompletionDate: new Date('2026-03-30') },
+      { _id: 'p-cut', projectNumber: 'PRJ-4', ...shop, fabricationLeadId: 'x', fabricationAssistantIds: ['cut'], estimatedCompletionDate: new Date('2026-12-30') },
     ]));
     fabUpdateAggregate.mockResolvedValue([
-      latestUpdate('p-qc', 'quality_check'), latestUpdate('p-rfd', 'ready_for_delivery'), latestUpdate('p-weld', 'welding'),
+      latestUpdate('p-qc', 'quality_check'), latestUpdate('p-rfd', 'ready_for_delivery'),
+      latestUpdate('p-weld', 'welding'), latestUpdate('p-cut', 'cutting'),
     ]);
 
     const staff = await listFabricationStaffWorkload();
 
-    expect(staff.map((member) => [member._id, member.teamStatus])).toEqual([['qc', 'finishing'], ['rfd', 'finishing'], ['weld', 'busy']]);
+    expect(staff.map((member) => [member._id, member.teamStatus, member.progressPercent])).toEqual([
+      ['rfd', 'finishing', 88], ['qc', 'finishing', 75], ['weld', 'busy', 38], ['cut', 'busy', 25],
+    ]);
+    expect(staff[2]).toMatchObject({ currentProjectId: 'p-weld' });
+    expect(staff[2]!.activeProjects[0]).toMatchObject({
+      deliveryType: DeliveryType.SHOP_FABRICATED, averagePercent: 38, nearCompletion: false,
+      tracks: [{ itemId: null, title: null, currentStage: 'welding', stageIndex: 3, stageCount: 8 }],
+    });
+    expect(staff[3]!.activeProjects[0]!.roles).toEqual(['assistant']);
+  });
+
+  it('takes the project still in the workshop as the current one, and averages all its items', async () => {
+    mocks.userFind.mockReturnValue(leanChain([{ _id: 'mark', firstName: 'Mark', lastName: 'Lim' }]));
+    const shop = { status: ProjectStatus.FABRICATION, deliveryType: DeliveryType.SHOP_FABRICATED, fabricationAssistantIds: [], deliveryCrewIds: [] };
+    mocks.projectFind.mockImplementation(projectsByStatus([
+      { _id: 'p-old', projectNumber: 'PRJ-1', ...shop, fabricationLeadId: 'mark' },
+      { _id: 'p-now', projectNumber: 'PRJ-2', ...shop, fabricationLeadId: 'mark' },
+    ]));
+    mocks.projectItemFind.mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([
+      { _id: 'i-rail', projectId: 'p-now', title: 'Railings' },
+      { _id: 'i-gate', projectId: 'p-now', title: 'Gate' },
+    ]) }) });
+    fabUpdateAggregate.mockResolvedValue([
+      latestUpdate('p-old', 'done'),
+      { _id: { projectId: 'p-now', projectItemId: 'i-rail' }, status: 'quality_check' },
+      { _id: { projectId: 'p-now', projectItemId: 'i-gate' }, status: 'welding' },
+    ]);
+
+    const [mark] = await listFabricationStaffWorkload();
+
+    // Railings at Quality Check, Gate in Welding: not eligible yet; (6/8 + 3/8) / 2 = 56%.
+    expect(mark).toMatchObject({ teamStatus: 'busy', currentProjectId: 'p-now', progressPercent: 56 });
+    expect(mark!.activeProjects.find((project) => project._id === 'p-now')!.tracks).toEqual([
+      expect.objectContaining({ title: 'Railings', currentStage: 'quality_check', stageIndex: 6 }),
+      expect.objectContaining({ title: 'Gate', currentStage: 'welding', stageIndex: 3 }),
+    ]);
   });
 
   it('returns an empty list when there is no fabrication staff', async () => {

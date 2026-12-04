@@ -164,7 +164,7 @@ export async function upsertConfig(
   ua?: string,
 ) {
   if (key === 'fabricator_near_deadline_days') {
-    throw AppError.badRequest("Fabricator availability now follows the engineer's target completion date, without an advance-day window");
+    throw AppError.badRequest("Fabricator availability now follows the fabrication lifecycle (every item at Quality Check), not a date window");
   }
   const existing = await Config.findOne({ key });
   if (key === 'gcash_payment') {

@@ -43,7 +43,7 @@ describe('one project in the workshop per fabricator', () => {
     mocks.updateAggregate.mockReturnValue([latest('p-51', FabricationStatus.FINISHING)]);
     await expect(assertFabricatorsFree('project-1', ['lance', 'mark'])).rejects.toMatchObject({
       code: ErrorCode.FABRICATOR_ALREADY_ASSIGNED,
-      message: expect.stringContaining("A fabricator can take a new project once the current project's target completion date is reached or it reaches Quality Check."),
+      message: expect.stringContaining('A fabricator can take a new project once every item of the current project reaches Quality Check.'),
     });
     // Only other active projects, and only lead / assistant roles.
     const filter = mocks.projectFind.mock.calls[0]![0];
@@ -68,35 +68,28 @@ describe('one project in the workshop per fabricator', () => {
 });
 
 describe('near completion (Quality Check or later)', () => {
-  it('waits for the target Manila date, with no 3-day advance window, retaining early Quality Check', async () => {
+  it('follows the lifecycle only: a passed target date frees nobody, Quality Check with a far date does (2026-12-04)', async () => {
     const projects = [
-      { _id: 'three', estimatedCompletionDate: '2026-11-21T15:59:59Z' },
-      { _id: 'four', estimatedCompletionDate: '2026-11-21T16:00:00Z' },
-      { _id: 'past', estimatedCompletionDate: '2026-11-17T00:00:00Z' },
-      { _id: 'today', estimatedCompletionDate: '2026-11-18T09:00:00Z' },
-      { _id: 'none' },
-      { _id: 'qc', estimatedCompletionDate: '2027-01-01T00:00:00Z' },
+      { _id: 'welding-past-target', estimatedCompletionDate: '2026-03-30T00:00:00Z' },
+      { _id: 'no-update-past-target', estimatedCompletionDate: '2020-01-01T00:00:00Z' },
+      { _id: 'qc-far-target', estimatedCompletionDate: '2027-01-01T00:00:00Z' },
+      { _id: 'qc-no-target' },
     ].map((project) => ({ ...project, status: ProjectStatus.FABRICATION, deliveryType: SHOP }));
-    mocks.updateAggregate.mockReturnValue([latest('qc', FabricationStatus.QUALITY_CHECK)]);
-    const progress = await fabricationTrackProgress(projects, { now: NOW });
-    expect(projects.map((project) => progress.get(project._id)?.nearCompletion)).toEqual([false, false, true, true, false, true]);
-    const before = await fabricationTrackProgress([{ _id: 'pending', status: ProjectStatus.PAYMENT_PENDING, estimatedCompletionDate: '2020-01-01' }], { now: NOW });
-    expect(before.get('pending')?.nearCompletion).toBe(false);
+    mocks.updateAggregate.mockReturnValue([
+      latest('welding-past-target', FabricationStatus.WELDING),
+      latest('qc-far-target', FabricationStatus.QUALITY_CHECK),
+      latest('qc-no-target', FabricationStatus.READY_FOR_DELIVERY),
+    ]);
+    const progress = await fabricationTrackProgress(projects);
+    expect(projects.map((project) => progress.get(project._id)?.nearCompletion)).toEqual([false, false, true, true]);
+    const before = await fabricationTrackProgress([{ _id: 'pending', status: ProjectStatus.PAYMENT_PENDING }]);
+    expect(before.get('pending')).toMatchObject({ nearCompletion: false, averagePercent: 0, tracks: [] });
   });
 
-  it('opens on the target Manila calendar date, with no advance days', async () => {
-    const project = { _id: 'p-1', status: ProjectStatus.FABRICATION, estimatedCompletionDate: '2026-11-19T10:00:00+08:00' };
-    const before = await fabricationTrackProgress([project], { now: new Date('2026-11-18T15:59:59Z') });
-    const at = await fabricationTrackProgress([project], { now: new Date('2026-11-18T16:00:00Z') });
-    expect(before.get('p-1')?.nearCompletion).toBe(false);
-    expect(at.get('p-1')?.nearCompletion).toBe(true);
-  });
-
-  it('reaches the engineer target date without unlocking delivery dates before Quality Check', async () => {
-    const project = { _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType: SHOP, estimatedCompletionDate: '2026-11-22T00:00:00+08:00' };
+  it('keeps delivery dates locked before Quality Check', async () => {
+    const project = { _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType: SHOP, estimatedCompletionDate: '2026-11-01T00:00:00+08:00' };
     mocks.updateAggregate.mockReturnValue([latest('p-1', FabricationStatus.CUTTING)]);
-    expect((await fabricationTrackProgress([project], { now: NOW })).get('p-1')?.nearCompletion).toBe(false);
-    expect((await fabricationTrackProgress([project], { now: new Date('2026-11-21T16:00:00Z') })).get('p-1')?.nearCompletion).toBe(true);
+    expect((await fabricationTrackProgress([project])).get('p-1')?.nearCompletion).toBe(false);
     expect(await isDeliveryDateUnlocked(project)).toBe(false);
   });
 
@@ -118,8 +111,8 @@ describe('near completion (Quality Check or later)', () => {
 
   it('uses the slowest item of a multi-item project, and falls back to the project-level update', async () => {
     mocks.itemFind.mockReturnValue([
-      { _id: 'item-a', projectId: 'p-1' }, { _id: 'item-b', projectId: 'p-1' },
-      { _id: 'item-c', projectId: 'p-2' },
+      { _id: 'item-a', projectId: 'p-1', title: 'Railings' }, { _id: 'item-b', projectId: 'p-1', title: 'Gate' },
+      { _id: 'item-c', projectId: 'p-2', title: 'Sink' },
     ]);
     mocks.updateAggregate.mockReturnValue([
       latest('p-1', FabricationStatus.READY_FOR_DELIVERY, 'item-a'),
@@ -135,11 +128,30 @@ describe('near completion (Quality Check or later)', () => {
     ]);
 
     expect(progress.get('p-1')).toMatchObject({ nearCompletion: false, currentStage: FabricationStatus.WELDING, stageIndex: 3, stageCount: 8 });
+    // One % for the project: the average of its items (Ready for Delivery 7/8 = 88%, Welding 3/8 = 38%).
+    expect(progress.get('p-1')?.averagePercent).toBe(63);
+    expect(progress.get('p-1')?.tracks).toEqual([
+      { itemId: 'item-a', title: 'Railings', currentStage: FabricationStatus.READY_FOR_DELIVERY, stageIndex: 7, stageCount: 8, progressPercent: 88 },
+      { itemId: 'item-b', title: 'Gate', currentStage: FabricationStatus.WELDING, stageIndex: 3, stageCount: 8, progressPercent: 38 },
+    ]);
+    expect(progress.get('p-3')?.tracks).toEqual([{ itemId: null, title: null, currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6, stageCount: 8, progressPercent: 75 }]);
     expect(progress.get('p-2')).toMatchObject({ nearCompletion: true, currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6 });
     expect(progress.get('p-3')).toMatchObject({ nearCompletion: true, progressPercent: 75 });
     expect(progress.get('p-4')).toMatchObject({ nearCompletion: false, stageIndex: 0 });
     // Only started projects are looked up, cancelled items are skipped.
     expect(mocks.itemFind.mock.calls[0]![0]).toEqual({ projectId: { $in: ['p-1', 'p-2', 'p-3'] }, status: { $ne: ProjectStatus.CANCELLED } });
+  });
+
+  it('needs EVERY item at Quality Check ("parehas na stage 6"), and is 100% only when every item is Done', async () => {
+    mocks.itemFind.mockReturnValue([{ _id: 'item-a', projectId: 'p-1', title: 'Railings' }, { _id: 'item-b', projectId: 'p-1', title: 'Gate' }]);
+    const run = async (a: string, b: string) => {
+      mocks.updateAggregate.mockReturnValue([latest('p-1', a, 'item-a'), latest('p-1', b, 'item-b')]);
+      return (await fabricationTrackProgress([{ _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType: SHOP }])).get('p-1');
+    };
+    expect(await run(FabricationStatus.QUALITY_CHECK, FabricationStatus.WELDING)).toMatchObject({ nearCompletion: false, averagePercent: 56 });
+    expect(await run(FabricationStatus.QUALITY_CHECK, FabricationStatus.QUALITY_CHECK)).toMatchObject({ nearCompletion: true, averagePercent: 75 });
+    expect(await run(FabricationStatus.DONE, FabricationStatus.QUALITY_CHECK)).toMatchObject({ nearCompletion: true, averagePercent: 88 });
+    expect(await run(FabricationStatus.DONE, FabricationStatus.DONE)).toMatchObject({ averagePercent: 100 });
   });
 
   it('is not near completion while an item has no update yet', async () => {
