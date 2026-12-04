@@ -43,7 +43,7 @@ const TEXT_COLUMNS = [
   { label: 'Date', width: 56 },
   { label: 'OR No.', width: 70 },
   { label: 'Customer', width: 90 },
-  { label: 'Project', width: 80 },
+  { label: 'Project ID', width: 80 },
   { label: 'Payment For', width: 203 },
   { label: 'Method', width: 52 },
 ];

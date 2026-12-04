@@ -115,7 +115,7 @@ describe('Revenue Report PDF', () => {
 
     const [page] = pageTexts(await generateRevenueReportPdf({ report, generatedBy: 'Sean Patrick Reyes (Cashier)', generatedAt: new Date('2026-12-04T07:15:00Z'), logoSrc: null }));
 
-    expect(page).toContain('DateOR No.CustomerProjectPayment ForMethodProject PaymentRevision FeeOcular FeeTotal Rev');
+    expect(page).toContain('DateOR No.CustomerProject IDPayment ForMethodProject PaymentRevision FeeOcular FeeTotal Rev');
     expect(page).not.toContain('Shop DrawingRevision Fee');
     // The row keeps its own text and puts the amount in Project Payment, Revision Fee 0, Ocular Fee 0, Total.
     // (The em dash reads back as another character from the PDF stream.)
