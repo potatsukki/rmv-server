@@ -19,6 +19,7 @@ import { assertFabricatorProjectAccess, isAssignedFabricationMember, usesFabrica
 import { announceReservedProjectStart, hasRequiredInitialFabricationPayment, reconcileFabricationStart } from '../projects/fabrication-start.js';
 import { assertProjectStaysOutOfWorkshop, stageIsNearCompletion } from '../projects/fabrication-scheduling.js';
 import { emitFabricationTeamChanged } from '../projects/fabrication-realtime.js';
+import { emitPaymentStagesUpdated } from '../reports/payment-stages-realtime.js';
 import { withSalesDayLocks } from '../appointments/sales-day-lock.js';
 import type { CreateFabricationUpdateInput, UpdateFabricationUpdateInput } from './fabrication.validation.js';
 
@@ -369,6 +370,7 @@ export async function createFabricationUpdate(
       const activationCfg = await getPaymentActivationConfig();
       const { activationMap, headsUpMap } = activationCfg;
       let planDirty = false;
+      let stageActivated = false;
 
       for (let i = 0; i < plan.stages.length; i++) {
         const stage = plan.stages[i];
@@ -386,6 +388,7 @@ export async function createFabricationUpdate(
         if (normalizedActivationTrigger && normalizedActivationTrigger === input.status) {
           stage.activatedAt = new Date();
           planDirty = true;
+          stageActivated = true;
 
           // Notify customer: payment is now due
           if (customer) {
@@ -444,6 +447,8 @@ export async function createFabricationUpdate(
 
       if (planDirty) {
         await plan.save();
+        // A stage that just became due moves from Not Yet Due to Due Now on the Payment Stages chart.
+        if (stageActivated) emitPaymentStagesUpdated('payment_stage_activated', project._id);
       }
     } catch (err) {
       // Payment activation errors should NOT block fabrication updates

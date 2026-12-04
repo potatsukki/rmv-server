@@ -90,9 +90,10 @@ describe('Revenue Report PDF', () => {
     const pages = pageTexts(pdf);
     expect(pages).toHaveLength(pageCount(pdf));
     expect(pages.length).toBeGreaterThan(2);
-    const columns = 'Project PaymentShop DrawingRevision FeeOcular FeeTotal Rev';
-    const [first, ...others] = [...pages].sort((a, b) => Number(b.includes('Verified Payments')) - Number(a.includes('Verified Payments')));
-    expect(first).toContain('Verified Payments');
+    const columns = 'Project PaymentRevision FeeOcular FeeTotal Rev';
+    const first = pages.find((text) => text.includes('Amounts in PHP'));
+    const others = pages.filter((text) => text !== first);
+    expect(first).not.toContain('Verified Payments');
     expect(first).toContain(columns);
     expect(first).not.toContain('December 2026 (continued)');
     for (const text of others) {
@@ -102,4 +103,25 @@ describe('Revenue Report PDF', () => {
     }
     expect(pages.filter((text) => text.includes('Grand Total (150 payments)'))).toHaveLength(1);
   }, 60_000);
+
+  it('has no Shop Drawing column: an old Shop Drawing payment counts under Project Payment (2026-12-04)', async () => {
+    const receivedAt = '2026-11-28T02:00:00.000Z';
+    const base = { source: 'payment' as const, receivedAt, day: manilaDay(receivedAt), customerName: 'Lindsay Tredes', projectNumber: 'PRJ-2026-00095', method: 'gcash' };
+    const report = buildRevenueReport([
+      { ...base, id: 'p-design', receiptNumber: 'RMV-2026-00001', type: 'design_fee', description: 'Shop Drawing — Railings Project', amount: 1000 },
+      { ...base, id: 'p-stage', receiptNumber: 'RMV-2026-00002', type: 'project_payment', description: 'Down Payment — Railings Project', amount: 5000 },
+      { ...base, id: 'p-revision', receiptNumber: 'RMV-2026-00003', type: 'revision_fee', description: 'Revision Fee (Revision 4)', amount: 1000 },
+    ], { dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' });
+
+    const [page] = pageTexts(await generateRevenueReportPdf({ report, generatedBy: 'Sean Patrick Reyes (Cashier)', generatedAt: new Date('2026-12-04T07:15:00Z'), logoSrc: null }));
+
+    expect(page).toContain('DateOR No.CustomerProject / Appt.Payment ForMethodProject PaymentRevision FeeOcular FeeTotal Rev');
+    expect(page).not.toContain('Shop DrawingRevision Fee');
+    // The row keeps its own text and puts the amount in Project Payment, Revision Fee 0, Ocular Fee 0, Total.
+    // (The em dash reads back as another character from the PDF stream.)
+    expect(page).toMatch(/Shop Drawing.{1,3}Railings ProjectGCash1,000\.000\.000\.001,000\.00/);
+    expect(page).toContain('Revision Fee (Revision 4)GCash0.001,000.000.001,000.00');
+    // Totals: Project Payment = 5,000 + 1,000 (old Shop Drawing), and the columns add up to Total Rev.
+    expect(page).toContain('November 2026 Totals (3 payments)6,000.001,000.000.007,000.00');
+  }, 30_000);
 });

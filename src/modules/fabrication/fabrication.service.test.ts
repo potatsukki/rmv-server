@@ -78,6 +78,9 @@ vi.mock('../notifications/socket.service.js', () => ({
   notifyUsers: vi.fn(),
 }));
 
+const realtimeMocks = vi.hoisted(() => ({ emitPaymentStages: vi.fn() }));
+vi.mock('../reports/payment-stages-realtime.js', () => ({ emitPaymentStagesUpdated: realtimeMocks.emitPaymentStages }));
+
 vi.mock('../notifications/email.service.js', () => ({
   sendFabricationUpdateEmail: vi.fn(),
   sendPaymentHeadsUpEmail: vi.fn(),
@@ -724,6 +727,8 @@ describe('createFabricationUpdate', () => {
     expect(stage.activatedAt).toBeInstanceOf(Date);
     expect(stage.headsUpSentAt).toBeInstanceOf(Date);
     expect(save).toHaveBeenCalled();
+    // Realtime (2026-12-04): the stage moves from Not Yet Due to Due Now on the cashier/admin chart.
+    expect(realtimeMocks.emitPaymentStages).toHaveBeenCalledWith('payment_stage_activated', expect.anything());
   });
 });
 

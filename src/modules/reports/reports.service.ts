@@ -16,6 +16,7 @@ import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-s
 import { countPendingReportGroupsForSalesStaff } from '../visit-reports/visit-reports.service.js';
 import { countCashToReceive, countUnresolvedDiscrepancies } from '../cash/cash-scope.js';
 import { MAX_REPORTABLE_PAYMENT_AMOUNT } from './revenue-report.js';
+import { getPaymentActivationConfig } from '../config/config.service.js';
 
 type LifecycleEscalationProfile = {
   ownerTeam: string;
@@ -452,10 +453,77 @@ export function computeAmountsReceivable(plans: ReceivablePlan[], excludedProjec
   return cents / 100;
 }
 
+/**
+ * Payment Stages chart groups (2026-12-04), in the order the chart shows them. Every stage of a
+ * chosen payment plan lands in exactly one group; cancelled projects and ₱0 stages are left out.
+ */
+export const PAYMENT_STAGE_GROUPS = ['paid', 'for_verification', 'due_now', 'overdue', 'declined', 'not_yet_due'] as const;
+export type PaymentStageGroup = (typeof PAYMENT_STAGE_GROUPS)[number];
+
+type GroupableStage = {
+  status?: string | null;
+  amount?: number | null;
+  remainingBalance?: number | null;
+  activatedAt?: Date | string | null;
+};
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Which chart group a stage belongs to, or null for a ₱0 stage (nothing to pay).
+ * - paid: verified (credits that cover a stage also verify it);
+ * - for_verification: proof sent, waiting for the cashier;
+ * - not_yet_due: not activated yet (waits for its fabrication milestone);
+ * - overdue: activated and still unpaid `overdueAfterDays` days later (the payment reminder rule);
+ * - declined / due_now: activated, unpaid, still within those days.
+ */
+export function classifyPaymentStage(stage: GroupableStage, now: Date, overdueAfterDays: number): PaymentStageGroup | null {
+  if (!(Number(stage.amount) > 0)) return null;
+  if (stage.status === PaymentStageStatus.VERIFIED) return 'paid';
+  if (stage.status === PaymentStageStatus.PROOF_SUBMITTED) return 'for_verification';
+  if (!stage.activatedAt) return 'not_yet_due';
+  const daysSinceDue = (now.getTime() - new Date(stage.activatedAt).getTime()) / DAY_MS;
+  if (daysSinceDue >= overdueAfterDays) return 'overdue';
+  return stage.status === PaymentStageStatus.DECLINED ? 'declined' : 'due_now';
+}
+
+/**
+ * What is still owed on an unpaid stage. A stage saved without a remaining balance still owes its
+ * whole amount, the same fallback the payment pages use when the customer pays it.
+ */
+function unpaidStageBalance(stage: GroupableStage) {
+  const remaining = Number(stage.remainingBalance);
+  return Number.isFinite(remaining) && remaining > 0 ? remaining : Number(stage.amount);
+}
+
+/** Count and amount per group: the stage amount for paid stages, the balance left for the others. */
+export function groupPaymentStages(
+  plans: Array<{ projectId?: Types.ObjectId | string | null; stages?: GroupableStage[] }>,
+  excludedProjectIds: Set<string>,
+  now: Date,
+  overdueAfterDays: number,
+) {
+  const groups = new Map<PaymentStageGroup, { count: number; cents: number }>(
+    PAYMENT_STAGE_GROUPS.map((key) => [key, { count: 0, cents: 0 }]),
+  );
+  for (const plan of plans) {
+    if (plan.projectId != null && excludedProjectIds.has(String(plan.projectId))) continue;
+    for (const stage of plan.stages ?? []) {
+      const key = classifyPaymentStage(stage, now, overdueAfterDays);
+      if (!key) continue;
+      const amount = key === 'paid' ? Number(stage.amount) : unpaidStageBalance(stage);
+      const group = groups.get(key)!;
+      group.count += 1;
+      group.cents += Math.round(amount * 100);
+    }
+  }
+  return PAYMENT_STAGE_GROUPS.map((key) => ({ key, count: groups.get(key)!.count, amount: groups.get(key)!.cents / 100 }));
+}
+
 export async function getPaymentStageReport(query: {
   dateFrom?: string;
   dateTo?: string;
-}) {
+}, now: Date = new Date()) {
   const filter: Record<string, unknown> = {};
   if (query.dateFrom || query.dateTo) {
     filter.createdAt = {};
@@ -463,7 +531,10 @@ export async function getPaymentStageReport(query: {
     if (query.dateTo) (filter.createdAt as Record<string, unknown>).$lte = new Date(query.dateTo + 'T23:59:59.999Z');
   }
 
-  const plans = await PaymentPlan.find(filter);
+  const [plans, activationConfig] = await Promise.all([
+    PaymentPlan.find(filter),
+    getPaymentActivationConfig(),
+  ]);
   const planProjectIds = [...new Set(plans.map((plan) => String(plan.projectId)))];
   const cancelledProjectIds = planProjectIds.length
     ? new Set((await Project.distinct('_id', {
@@ -471,6 +542,8 @@ export async function getPaymentStageReport(query: {
       status: ProjectStatus.CANCELLED,
     })).map(String))
     : new Set<string>();
+  const graceDays = Number(activationConfig.reminderGraceDays);
+  const overdueAfterDays = Number.isFinite(graceDays) && graceDays >= 0 ? graceDays : 3;
 
   const statusCounts: Record<string, number> = {};
   let totalAmount = 0;
@@ -490,6 +563,11 @@ export async function getPaymentStageReport(query: {
     totalAmount,
     totalPaid,
     amountsReceivable: computeAmountsReceivable(plans, cancelledProjectIds),
+    /** The Payment Stages chart (2026-12-04): all six groups in chart order, zeros included. */
+    stageGroups: groupPaymentStages(plans, cancelledProjectIds, now, overdueAfterDays),
+    /** Days after a stage becomes due before it counts as overdue (payment_reminder_grace_days). */
+    overdueAfterDays,
+    /** Raw stage statuses, every plan included; kept for older web builds. */
     byStatus: Object.entries(statusCounts).map(([status, count]) => ({
       status,
       count,

@@ -57,6 +57,8 @@ vi.mock('../notifications/socket.service.js', () => ({
   notifyBookingAgents: vi.fn(), notifyRoleExcept: vi.fn(), notifyUsers: vi.fn(),
 }));
 vi.mock('../../services/contract.service.js', () => ({ generateAndUploadContract: vi.fn() }));
+const realtimeMocks = vi.hoisted(() => ({ emitPaymentStages: vi.fn() }));
+vi.mock('../reports/payment-stages-realtime.js', () => ({ emitPaymentStagesUpdated: realtimeMocks.emitPaymentStages }));
 vi.mock('../uploads/upload.service.js', () => ({
   generateDownloadUrl: vi.fn(), verifyFileExists: vi.fn(),
 }));
@@ -1390,6 +1392,8 @@ describe('selectPaymentPlan for a project with several items', () => {
     expect(result.paymentPlan!.stages[0]).toMatchObject({ label: 'Full Payment', amount: 3000, remainingBalance: 3000 });
     expect(mocks.projectItemUpdateMany).toHaveBeenCalledWith({ _id: { $in: ['item-1', 'item-2'] }, status: ProjectStatus.APPROVED }, { $set: { status: ProjectStatus.PAYMENT_PENDING } });
     expect(project.status).toBe(ProjectStatus.PAYMENT_PENDING);
+    // Realtime (2026-12-04): the cashier/admin Payment Stages chart reloads without a refresh.
+    expect(realtimeMocks.emitPaymentStages).toHaveBeenCalledWith('payment_plan_selected', 'project-1');
   });
 
   it('waits until every item is approved before payment can be chosen', async () => {
@@ -1403,6 +1407,32 @@ describe('selectPaymentPlan for a project with several items', () => {
     mocks.paymentPlanFind.mockResolvedValue([{ _id: 'plan-1' }]);
     mocks.blueprintFindOne.mockImplementation(() => ({ sort: vi.fn().mockResolvedValue(quotation(1000)) }));
     await expect(selectPaymentPlan('project-1', { paymentType: 'full' } as any, actorId)).rejects.toThrow('already exists for this project');
+  });
+});
+
+describe('transitionProject to Cancelled (Payment Stages realtime, 2026-12-04)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.auditCreate.mockResolvedValue({});
+  });
+
+  it('tells the cashier/admin Payment Stages chart to reload', async () => {
+    const project = { _id: 'project-1', title: 'Gate', customerId: 'customer-1', status: ProjectStatus.PAYMENT_PENDING, save: vi.fn() };
+    mocks.projectFindById.mockResolvedValue(project);
+
+    await transitionProject('project-1', { status: ProjectStatus.CANCELLED, cancelReason: 'Customer backed out' } as any, actorId);
+
+    expect(project.status).toBe(ProjectStatus.CANCELLED);
+    expect(realtimeMocks.emitPaymentStages).toHaveBeenCalledWith('project_cancelled', 'project-1');
+  });
+
+  it('stays quiet for other status changes', async () => {
+    const project = { _id: 'project-1', title: 'Gate', customerId: 'customer-1', status: ProjectStatus.PAYMENT_PENDING, save: vi.fn() };
+    mocks.projectFindById.mockResolvedValue(project);
+
+    await transitionProject('project-1', { status: ProjectStatus.BLUEPRINT } as any, actorId);
+
+    expect(realtimeMocks.emitPaymentStages).not.toHaveBeenCalled();
   });
 });
 
