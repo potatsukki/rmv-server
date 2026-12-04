@@ -38,6 +38,14 @@ vi.mock('../visit-reports/visit-reports.service.js', () => ({
   countPendingReportGroupsForSalesStaff: mockCountPendingReportGroupsForSalesStaff,
 }));
 
+const { mockGetPaymentActivationConfig } = vi.hoisted(() => ({
+  mockGetPaymentActivationConfig: vi.fn(),
+}));
+
+vi.mock('../config/config.service.js', () => ({
+  getPaymentActivationConfig: mockGetPaymentActivationConfig,
+}));
+
 vi.mock('../../models/index.js', () => ({
   Project: { countDocuments: dashboardMocks.projectCount, find: dashboardMocks.projectFind, distinct: dashboardMocks.projectDistinct },
   Payment: { countDocuments: dashboardMocks.paymentCount, aggregate: dashboardMocks.paymentAggregate, distinct: dashboardMocks.paymentDistinct },
@@ -66,6 +74,8 @@ import {
   getLifecycleMismatchHotspots,
   getDashboardSummary,
   getPaymentStageReport,
+  classifyPaymentStage,
+  PAYMENT_STAGE_GROUPS,
   todayScheduleFilter,
 } from './reports.service.js';
 import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-status-groups.js';
@@ -544,6 +554,7 @@ describe('getPaymentStageReport amounts receivable', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dashboardMocks.projectDistinct.mockResolvedValue([]);
+    mockGetPaymentActivationConfig.mockResolvedValue({ reminderGraceDays: 3 });
   });
 
   it('is never negative when an overpayment was carried to the next stage', async () => {
@@ -618,5 +629,125 @@ describe('getPaymentStageReport amounts receivable', () => {
 
     expect(dashboardMocks.projectDistinct).not.toHaveBeenCalled();
     expect(report.amountsReceivable).toBe(0);
+  });
+});
+
+describe('Payment Stages chart groups (2026-12-04)', () => {
+  const NOW = new Date('2026-12-04T08:00:00.000Z');
+  const daysAgo = (days: number) => new Date(NOW.getTime() - days * 24 * 60 * 60 * 1000);
+  function stage(status: string, amount: number, extra: Record<string, unknown> = {}) {
+    return { status, amount, amountPaid: 0, creditApplied: 0, remainingBalance: amount, activatedAt: null, ...extra };
+  }
+  const group = (report: Awaited<ReturnType<typeof getPaymentStageReport>>, key: string) =>
+    report.stageGroups.find((entry) => entry.key === key)!;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dashboardMocks.projectDistinct.mockResolvedValue([]);
+    mockGetPaymentActivationConfig.mockResolvedValue({ reminderGraceDays: 3 });
+  });
+
+  it('puts each stage in one group', () => {
+    expect(classifyPaymentStage(stage('verified', 1000), NOW, 3)).toBe('paid');
+    expect(classifyPaymentStage(stage('proof_submitted', 1000, { activatedAt: daysAgo(10) }), NOW, 3)).toBe('for_verification');
+    expect(classifyPaymentStage(stage('pending', 1000), NOW, 3)).toBe('not_yet_due');
+    expect(classifyPaymentStage(stage('declined', 1000), NOW, 3)).toBe('not_yet_due');
+    expect(classifyPaymentStage(stage('pending', 1000, { activatedAt: daysAgo(1) }), NOW, 3)).toBe('due_now');
+    expect(classifyPaymentStage(stage('declined', 1000, { activatedAt: daysAgo(1) }), NOW, 3)).toBe('declined');
+    expect(classifyPaymentStage(stage('pending', 1000, { activatedAt: daysAgo(4) }), NOW, 3)).toBe('overdue');
+    expect(classifyPaymentStage(stage('declined', 1000, { activatedAt: daysAgo(4) }), NOW, 3)).toBe('overdue');
+  });
+
+  it('turns overdue exactly when the reminder grace days have passed', () => {
+    const justBefore = new Date(daysAgo(3).getTime() + 1000);
+    expect(classifyPaymentStage(stage('pending', 1000, { activatedAt: justBefore }), NOW, 3)).toBe('due_now');
+    expect(classifyPaymentStage(stage('pending', 1000, { activatedAt: daysAgo(3) }), NOW, 3)).toBe('overdue');
+    expect(classifyPaymentStage(stage('pending', 1000, { activatedAt: daysAgo(1) }), NOW, 0)).toBe('overdue');
+  });
+
+  it('leaves out ₱0 stages, even the ones marked verified', () => {
+    expect(classifyPaymentStage(stage('verified', 0, { remainingBalance: 0 }), NOW, 3)).toBeNull();
+    expect(classifyPaymentStage(stage('pending', 0, { remainingBalance: 0 }), NOW, 3)).toBeNull();
+  });
+
+  it('returns all six groups in chart order with counts and amounts', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-installment', stages: [
+        stage('verified', 30000, { amountPaid: 30000, remainingBalance: 0, activatedAt: daysAgo(20) }),
+        stage('pending', 40000, { activatedAt: daysAgo(5) }),
+        stage('pending', 30000),
+      ] },
+      { projectId: 'p-full', stages: [stage('proof_submitted', 15000.5, { activatedAt: daysAgo(1) })] },
+      { projectId: 'p-partial', stages: [stage('pending', 20000, { amountPaid: 5000, remainingBalance: 15000, activatedAt: daysAgo(1) })] },
+      { projectId: 'p-declined', stages: [stage('declined', 8000, { activatedAt: daysAgo(2) })] },
+      { projectId: 'p-credit', stages: [stage('verified', 0, { remainingBalance: 0, activatedAt: daysAgo(1) })] },
+    ]);
+
+    const report = await getPaymentStageReport({}, NOW);
+
+    expect(report.stageGroups.map((entry) => entry.key)).toEqual([...PAYMENT_STAGE_GROUPS]);
+    expect(report.stageGroups).toEqual([
+      { key: 'paid', count: 1, amount: 30000 },
+      { key: 'for_verification', count: 1, amount: 15000.5 },
+      { key: 'due_now', count: 1, amount: 15000 },
+      { key: 'overdue', count: 1, amount: 40000 },
+      { key: 'declined', count: 1, amount: 8000 },
+      { key: 'not_yet_due', count: 1, amount: 30000 },
+    ]);
+    expect(report.overdueAfterDays).toBe(3);
+  });
+
+  it('leaves out cancelled projects, like Amounts Receivable', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-open', stages: [stage('pending', 10000, { activatedAt: daysAgo(1) })] },
+      { projectId: 'p-cancelled', stages: [stage('verified', 50000, { remainingBalance: 0 }), stage('pending', 80000, { activatedAt: daysAgo(9) })] },
+    ]);
+    dashboardMocks.projectDistinct.mockResolvedValue(['p-cancelled']);
+
+    const report = await getPaymentStageReport({}, NOW);
+
+    expect(group(report, 'due_now')).toEqual({ key: 'due_now', count: 1, amount: 10000 });
+    expect(group(report, 'paid').count).toBe(0);
+    expect(group(report, 'overdue').count).toBe(0);
+  });
+
+  it('adds up to Amounts Receivable for the unpaid groups', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-1', stages: [
+        stage('verified', 10000, { amountPaid: 10000, remainingBalance: 0, activatedAt: daysAgo(30) }),
+        stage('pending', 12500.25, { activatedAt: daysAgo(8) }),
+        stage('pending', 7000),
+      ] },
+      { projectId: 'p-2', stages: [stage('proof_submitted', 9000, { activatedAt: daysAgo(1) }), stage('declined', 3000.5, { activatedAt: daysAgo(1) })] },
+    ]);
+
+    const report = await getPaymentStageReport({}, NOW);
+    const unpaid = report.stageGroups.filter((entry) => entry.key !== 'paid').reduce((sum, entry) => sum + entry.amount, 0);
+
+    expect(unpaid).toBeCloseTo(report.amountsReceivable, 2);
+    expect(report.amountsReceivable).toBe(31500.75);
+  });
+
+  it('counts the whole amount of an unpaid stage saved without a remaining balance', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-legacy', stages: [stage('pending', 6000, { remainingBalance: 0, activatedAt: daysAgo(1) })] },
+    ]);
+
+    const report = await getPaymentStageReport({}, NOW);
+
+    expect(group(report, 'due_now')).toEqual({ key: 'due_now', count: 1, amount: 6000 });
+  });
+
+  it('uses the payment reminder grace days from Settings', async () => {
+    mockGetPaymentActivationConfig.mockResolvedValue({ reminderGraceDays: 7 });
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-1', stages: [stage('pending', 5000, { activatedAt: daysAgo(5) })] },
+    ]);
+
+    const report = await getPaymentStageReport({}, NOW);
+
+    expect(report.overdueAfterDays).toBe(7);
+    expect(group(report, 'due_now').count).toBe(1);
+    expect(group(report, 'overdue').count).toBe(0);
   });
 });

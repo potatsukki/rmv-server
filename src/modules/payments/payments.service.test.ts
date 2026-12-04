@@ -9,6 +9,7 @@ const {
   mockProjectItemUpdateMany,
   mockProjectItemFind,
   mockPaymentPlanFindOne,
+  mockPaymentPlanFindById,
   mockPaymentCreate,
   mockUserFindById,
   mockAppointmentFindById,
@@ -22,6 +23,7 @@ const {
   mockProjectItemUpdateMany: vi.fn(),
   mockProjectItemFind: vi.fn(),
   mockPaymentPlanFindOne: vi.fn(),
+  mockPaymentPlanFindById: vi.fn(),
   mockPaymentCreate: vi.fn(),
   mockUserFindById: vi.fn(),
   mockAppointmentFindById: vi.fn(),
@@ -30,7 +32,7 @@ const {
 }));
 
 vi.mock('../../models/index.js', () => ({
-  PaymentPlan: { findOne: mockPaymentPlanFindOne },
+  PaymentPlan: { findOne: mockPaymentPlanFindOne, findById: mockPaymentPlanFindById },
   Payment: {
     findById: mockPaymentFindById,
     find: mockPaymentFind,
@@ -49,7 +51,7 @@ vi.mock('../../models/index.js', () => ({
   ReceiptCounter: { findOneAndUpdate: mockReceiptCounterUpdate },
   Appointment: { findById: mockAppointmentFindById },
 }));
-vi.mock('../../models/Payment.js', () => ({ PaymentPlan: { findOne: mockPaymentPlanFindOne } }));
+vi.mock('../../models/Payment.js', () => ({ PaymentPlan: { findOne: mockPaymentPlanFindOne, findById: mockPaymentPlanFindById } }));
 
 vi.mock('../notifications/socket.service.js', () => ({
   createAndSendNotification: vi.fn(),
@@ -59,6 +61,9 @@ vi.mock('../notifications/socket.service.js', () => ({
   emitRoleEvent: vi.fn(),
   emitPaymentsQueueUpdated: vi.fn(),
 }));
+
+const realtimeMocks = vi.hoisted(() => ({ emitPaymentStages: vi.fn() }));
+vi.mock('../reports/payment-stages-realtime.js', () => ({ emitPaymentStagesUpdated: realtimeMocks.emitPaymentStages }));
 
 vi.mock('../notifications/email.service.js', () => ({
   sendPaymentVerifiedEmail: vi.fn(),
@@ -119,6 +124,7 @@ import {
   listGcashPayments,
   getReceiptDownloadUrl,
   issueGcashReceipt,
+  updatePaymentPlan,
 } from './payments.service.js';
 import { sendPaymentVerifiedEmail } from '../notifications/email.service.js';
 import { generateReceiptPdf } from '../../services/receipt.service.js';
@@ -436,5 +442,33 @@ describe('approved GCash PDF receipt email', () => {
     await issueGcashReceipt(receiptPayment);
     expect(sendPaymentVerifiedEmail).not.toHaveBeenCalled();
     expect(receiptPayment.save).toHaveBeenCalled();
+  });
+});
+
+describe('updatePaymentPlan (Payment Stages realtime, 2026-12-04)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAuditCreate.mockResolvedValue({});
+    mockProjectFindById.mockReturnValue({ select: vi.fn().mockResolvedValue(null) });
+  });
+
+  it('tells the cashier/admin Payment Stages chart to reload after the new stages are saved', async () => {
+    const save = vi.fn();
+    const plan = { _id: 'plan-1', projectId: 'project-1', isImmutable: false, totalAmount: 10000, isPayInFull: false, stages: [] as unknown[], save };
+    mockPaymentPlanFindById.mockResolvedValue(plan);
+
+    await updatePaymentPlan('plan-1', { stages: [{ percentage: 50 }, { percentage: 50 }] } as any, 'cashier-1');
+
+    expect(save).toHaveBeenCalled();
+    expect(plan.stages).toHaveLength(2);
+    expect(realtimeMocks.emitPaymentStages).toHaveBeenCalledWith('payment_plan_updated', 'project-1');
+    expect(save.mock.invocationCallOrder[0]).toBeLessThan(realtimeMocks.emitPaymentStages.mock.invocationCallOrder[0]!);
+  });
+
+  it('does not announce a plan that cannot be changed', async () => {
+    mockPaymentPlanFindById.mockResolvedValue({ _id: 'plan-1', projectId: 'project-1', isImmutable: true, save: vi.fn() });
+
+    await expect(updatePaymentPlan('plan-1', { totalAmount: 1 } as any, 'cashier-1')).rejects.toThrow('cannot be modified');
+    expect(realtimeMocks.emitPaymentStages).not.toHaveBeenCalled();
   });
 });

@@ -76,6 +76,7 @@ import {
   deliveryDateUnlockStage, fabricationTrackProgress, findWorkshopConflicts, isDeliveryDateUnlocked, lockFabricators, manilaToday, readableDay,
 } from './fabrication-scheduling.js';
 import { emitFabricationTeamChanged } from './fabrication-realtime.js';
+import { emitPaymentStagesUpdated } from '../reports/payment-stages-realtime.js';
 import { triggerFabricationAutoAssign } from './fabrication-auto-assign-trigger.js';
 
 // Stages the Payments page lists even when nothing is due right now (billing history included).
@@ -2242,6 +2243,8 @@ export async function selectPaymentPlan(
       : `Your ${input.paymentType === 'full' ? 'full payment' : 'installment'} plan for "${project.title}" is ready. You can now continue to payments.`,
     buildProjectItemLink(project._id.toString(), 'payments', paymentTargets[0]?.projectItemId),
   );
+  // Realtime: the new stages show on the cashier/admin Payment Stages chart without a refresh.
+  emitPaymentStagesUpdated('payment_plan_selected', project._id);
 
   return { paymentPlan: plans[0], paymentPlans: plans, project };
 }
@@ -3163,7 +3166,11 @@ export async function transitionProject(
 
   await project.save();
   // A project that stops before the design fee is paid is not charged for it.
-  if (input.status === ProjectStatus.CANCELLED) await markDesignFeeNotCharged(project._id);
+  if (input.status === ProjectStatus.CANCELLED) {
+    await markDesignFeeNotCharged(project._id);
+    // A cancelled project's stages leave the Payment Stages chart and Amounts Receivable at once.
+    emitPaymentStagesUpdated('project_cancelled', project._id);
+  }
   // Entering or leaving the fabrication phase changes the team cards and every fabricator's load.
   if ([oldStatus, input.status].some((status) => ACTIVE_FABRICATION_STATUSES.includes(status))) {
     emitFabricationTeamChanged(project);

@@ -9,6 +9,7 @@ import {
 } from '../../utils/constants.js';
 import { paymentStateMachine } from '../../utils/stateMachine.js';
 import { createAndSendNotification, notifyRole, notifyUsers, emitPaymentsQueueUpdated } from '../notifications/socket.service.js';
+import { emitPaymentStagesUpdated } from '../reports/payment-stages-realtime.js';
 import { sendPaymentVerifiedEmail, sendPaymentDeclinedEmail } from '../notifications/email.service.js';
 import { formatCurrency, generateReceiptNumber } from '../../utils/helpers.js';
 import { createStageCheckoutSession } from '../../services/paymongo.service.js';
@@ -164,6 +165,7 @@ export async function createPaymentPlan(
   });
 
   await handleInitialFabricationPaymentVerified(project._id, plan);
+  emitPaymentStagesUpdated('payment_plan_created', project._id);
 
   // Notify customer
   await createAndSendNotification(
@@ -223,6 +225,7 @@ export async function updatePaymentPlan(
   }
 
   await plan.save();
+  emitPaymentStagesUpdated('payment_plan_updated', plan.projectId);
 
   await AuditLog.create({
     action: AuditAction.PAYMENT_PLAN_UPDATED,

@@ -9,7 +9,7 @@ import type { TransactionType } from '../modules/payments/transactions.service.j
 
 /**
  * Revenue Report PDF (2026-12-04), laid out like the user's sample: title, date range and Group By on
- * the left, the logo on the right, a gray "Verified Payments" bar, then per group a bold header, the
+ * the left, the logo on the right, then per group a bold header, the
  * column headers, the rows and a "... Totals" line. A4 landscape. ASCII text only, because the
  * built-in Helvetica has no peso sign; amounts are in PHP.
  */
@@ -24,20 +24,27 @@ export interface RevenueReportPdfData {
   logoSrc?: string | null;
 }
 
-const AMOUNT_COLUMNS: Array<{ type: TransactionType; label: string; width: number }> = [
-  { type: 'project_payment', label: 'Project Payment', width: 62 },
-  { type: 'design_fee', label: 'Shop Drawing', width: 56 },
-  { type: 'revision_fee', label: 'Revision Fee', width: 54 },
-  { type: 'ocular_fee', label: 'Ocular Fee', width: 54 },
+/**
+ * Amount columns. No Shop Drawing column since 2026-12-04: since Dec 2 the shop drawing is billed in
+ * the project costing and paid with the project payments, so older separate Shop Drawing payments
+ * are counted under Project Payment (their Payment For still says "Shop Drawing — …").
+ */
+const AMOUNT_COLUMNS: Array<{ key: string; label: string; types: TransactionType[]; width: number }> = [
+  { key: 'project_payment', label: 'Project Payment', types: ['project_payment', 'design_fee'], width: 62 },
+  { key: 'revision_fee', label: 'Revision Fee', types: ['revision_fee'], width: 54 },
+  { key: 'ocular_fee', label: 'Ocular Fee', types: ['ocular_fee'], width: 54 },
 ];
+const columnTotal = (column: (typeof AMOUNT_COLUMNS)[number], totals: RevenueTotals) =>
+  column.types.reduce((cents, type) => cents + Math.round((totals.byType[type] ?? 0) * 100), 0) / 100;
 const TOTAL_WIDTH = 64;
-// OR No. fits "RMV-2026-00010" with a gap; Method fits "Bank Transfer" on one line.
+// OR No. fits "RMV-2026-00010" with a gap; Method fits "Bank Transfer" on one line. Payment For has
+// the width the Shop Drawing column used.
 const TEXT_COLUMNS = [
   { label: 'Date', width: 56 },
   { label: 'OR No.', width: 70 },
   { label: 'Customer', width: 90 },
   { label: 'Project / Appt.', width: 80 },
-  { label: 'Payment For', width: 147 },
+  { label: 'Payment For', width: 203 },
   { label: 'Method', width: 52 },
 ];
 const TEXT_WIDTH = TEXT_COLUMNS.reduce((sum, column) => sum + column.width, 0);
@@ -53,11 +60,10 @@ const s = StyleSheet.create({
   title: { fontSize: 20, fontFamily: 'Helvetica-Bold', marginBottom: 4 },
   meta: { fontSize: 11, marginBottom: 1.5 },
   metaMuted: { fontSize: 8, color: '#555', marginTop: 3 },
-  brand: { alignItems: 'flex-end', width: 190 },
+  brand: { alignItems: 'center', width: 144 },
   // rmv-report-logo.png is 800 x 307 (RMV + "STAINLESS STEEL FABRICATION"); keep that shape.
-  logo: { width: 160, height: 61.4 },
-  bar: { backgroundColor: '#d9d9d9', borderWidth: 0.6, borderColor: '#9a9a9a', paddingVertical: 4, marginBottom: 4 },
-  barText: { fontSize: 11, fontFamily: 'Helvetica-Bold', textAlign: 'center' },
+  logo: { width: 144, height: 55.26 },
+  address: { fontSize: 8, marginTop: 3, textAlign: 'center' },
   groupTitle: { fontSize: 10, fontFamily: 'Helvetica-Bold', textDecoration: 'underline', marginTop: 9, marginBottom: 4 },
   columnHeader: { flexDirection: 'row', borderBottomWidth: 0.8, borderBottomColor: '#222', paddingBottom: 2, marginBottom: 1 },
   headCell: { fontFamily: 'Helvetica-Bold', fontSize: 7.5, paddingRight: 3 },
@@ -82,7 +88,7 @@ function ColumnHeader() {
   return (
     <View style={s.columnHeader}>
       {TEXT_COLUMNS.map((column) => <Text key={column.label} style={[s.headCell, { width: column.width }]}>{column.label}</Text>)}
-      {AMOUNT_COLUMNS.map((column) => <Text key={column.type} style={[s.headCell, s.right, { width: column.width }]}>{column.label}</Text>)}
+      {AMOUNT_COLUMNS.map((column) => <Text key={column.key} style={[s.headCell, s.right, { width: column.width }]}>{column.label}</Text>)}
       <Text style={[s.headCell, s.right, { width: TOTAL_WIDTH }]}>Total Rev</Text>
     </View>
   );
@@ -100,11 +106,14 @@ function Row({ row }: { row: RevenueRow }) {
       <Text style={[s.cell, { width: TEXT_COLUMNS[3]!.width }]}>{row.projectNumber || row.appointmentNumber || '-'}</Text>
       <Text style={[s.cell, { width: TEXT_COLUMNS[4]!.width }]} hyphenationCallback={wholeWords}>{row.description}</Text>
       <Text style={[s.cell, { width: TEXT_COLUMNS[5]!.width }]} hyphenationCallback={wholeWords}>{formatMethod(row.method)}</Text>
-      {AMOUNT_COLUMNS.map((column) => (
-        <Text key={column.type} style={[s.cell, s.right, { width: column.width }, row.type === column.type ? {} : s.muted]}>
-          {money(row.type === column.type ? row.amount : 0)}
-        </Text>
-      ))}
+      {AMOUNT_COLUMNS.map((column) => {
+        const inColumn = column.types.includes(row.type);
+        return (
+          <Text key={column.key} style={[s.cell, s.right, { width: column.width }, inColumn ? {} : s.muted]}>
+            {money(inColumn ? row.amount : 0)}
+          </Text>
+        );
+      })}
       <Text style={[s.cell, s.right, s.bold, { width: TOTAL_WIDTH }]}>{money(row.amount)}</Text>
     </View>
   );
@@ -115,7 +124,7 @@ function TotalsRow({ label, totals, style }: { label: string; totals: RevenueTot
     <View style={style} wrap={false}>
       <Text style={[s.cell, s.bold, s.right, { width: TEXT_WIDTH, paddingRight: 8 }]}>{label}</Text>
       {AMOUNT_COLUMNS.map((column) => (
-        <Text key={column.type} style={[s.cell, s.bold, s.right, { width: column.width }]}>{money(totals.byType[column.type] ?? 0)}</Text>
+        <Text key={column.key} style={[s.cell, s.bold, s.right, { width: column.width }]}>{money(columnTotal(column, totals))}</Text>
       ))}
       <Text style={[s.cell, s.bold, s.right, { width: TOTAL_WIDTH }]}>{money(totals.revenue)}</Text>
     </View>
@@ -196,11 +205,8 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
           </View>
           <View style={s.brand}>
             {data.logoSrc ? <Image src={data.logoSrc} style={s.logo} /> : null}
+            <Text style={s.address}>BIR Village, Novaliches, Quezon City</Text>
           </View>
-        </View>
-
-        <View style={s.bar}>
-          <Text style={s.barText}>Verified Payments</Text>
         </View>
 
         {report.groups.length === 0 ? (
