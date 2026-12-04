@@ -430,6 +430,29 @@ export async function getRevenueReport(query: {
 
 // ── Payment Stage Breakdown ──
 
+type ReceivablePlan = {
+  projectId?: Types.ObjectId | string | null;
+  stages?: Array<{ remainingBalance?: number | null }>;
+};
+
+/**
+ * Amounts Receivable: what customers still owe on the payment plans they chose, every stage
+ * included (also the ones still waiting for fabrication), leaving out the given projects
+ * (cancelled ones). Uses each stage's remaining balance, so an overpayment carried to the next
+ * stage is not counted twice; never negative.
+ */
+export function computeAmountsReceivable(plans: ReceivablePlan[], excludedProjectIds: Set<string> = new Set()): number {
+  let cents = 0;
+  for (const plan of plans) {
+    if (plan.projectId != null && excludedProjectIds.has(String(plan.projectId))) continue;
+    for (const stage of plan.stages ?? []) {
+      const remaining = Number(stage.remainingBalance);
+      if (Number.isFinite(remaining) && remaining > 0) cents += Math.round(remaining * 100);
+    }
+  }
+  return cents / 100;
+}
+
 export async function getPaymentStageReport(query: {
   dateFrom?: string;
   dateTo?: string;
@@ -442,6 +465,13 @@ export async function getPaymentStageReport(query: {
   }
 
   const plans = await PaymentPlan.find(filter);
+  const planProjectIds = [...new Set(plans.map((plan) => String(plan.projectId)))];
+  const cancelledProjectIds = planProjectIds.length
+    ? new Set((await Project.distinct('_id', {
+      _id: { $in: planProjectIds },
+      status: ProjectStatus.CANCELLED,
+    })).map(String))
+    : new Set<string>();
 
   const statusCounts: Record<string, number> = {};
   let totalAmount = 0;
@@ -460,7 +490,7 @@ export async function getPaymentStageReport(query: {
     totalPlans: plans.length,
     totalAmount,
     totalPaid,
-    totalOutstanding: totalAmount - totalPaid,
+    amountsReceivable: computeAmountsReceivable(plans, cancelledProjectIds),
     byStatus: Object.entries(statusCounts).map(([status, count]) => ({
       status,
       count,

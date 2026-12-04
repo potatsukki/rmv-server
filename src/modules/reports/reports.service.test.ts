@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const dashboardMocks = vi.hoisted(() => ({
   projectCount: vi.fn(),
   projectFind: vi.fn(),
+  projectDistinct: vi.fn(),
   paymentCount: vi.fn(),
   paymentAggregate: vi.fn(),
   paymentDistinct: vi.fn(),
@@ -38,7 +39,7 @@ vi.mock('../visit-reports/visit-reports.service.js', () => ({
 }));
 
 vi.mock('../../models/index.js', () => ({
-  Project: { countDocuments: dashboardMocks.projectCount, find: dashboardMocks.projectFind },
+  Project: { countDocuments: dashboardMocks.projectCount, find: dashboardMocks.projectFind, distinct: dashboardMocks.projectDistinct },
   Payment: { countDocuments: dashboardMocks.paymentCount, aggregate: dashboardMocks.paymentAggregate, distinct: dashboardMocks.paymentDistinct },
   PaymentPlan: { find: dashboardMocks.planFind },
   Appointment: { countDocuments: dashboardMocks.appointmentCount },
@@ -64,6 +65,7 @@ import {
   acknowledgeLifecycleMismatchHotspot,
   getLifecycleMismatchHotspots,
   getDashboardSummary,
+  getPaymentStageReport,
   todayScheduleFilter,
 } from './reports.service.js';
 import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-status-groups.js';
@@ -531,5 +533,90 @@ describe('getLifecycleMismatchHotspots', () => {
 
     expect(cleared.acknowledged).toBe(false);
     expect(cleared.acknowledgedAt).toBeNull();
+  });
+});
+
+describe('getPaymentStageReport amounts receivable', () => {
+  function stage(amount: number, amountPaid: number, remainingBalance: number, status = 'pending', creditApplied = 0) {
+    return { status, amount, amountPaid, remainingBalance, creditApplied };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dashboardMocks.projectDistinct.mockResolvedValue([]);
+  });
+
+  it('is never negative when an overpayment was carried to the next stage', async () => {
+    // Stage 1 of 10,000 paid with 12,000: the stage keeps 12,000 paid and the 2,000 extra is also
+    // added to stage 2 as credit. The old "total - paid" counted that 2,000 twice.
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-overpaid', stages: [
+        stage(10000, 12000, 0, 'verified'),
+        stage(2000, 2000, 0, 'verified', 2000),
+      ] },
+      { projectId: 'p-overpaid-2', stages: [
+        stage(10000, 15000, 0, 'verified'),
+        stage(10000, 5000, 5000, 'pending', 5000),
+      ] },
+    ]);
+
+    const report = await getPaymentStageReport({});
+
+    expect(report.totalAmount - report.totalPaid).toBeLessThan(0);
+    expect(report.amountsReceivable).toBe(5000);
+    expect(report).not.toHaveProperty('totalOutstanding');
+  });
+
+  it('counts the whole remaining balance, stages still waiting for fabrication included', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-stage-1-paid', stages: [
+        stage(30000, 30000, 0, 'verified'),
+        stage(40000, 0, 40000),
+        stage(30000, 0, 30000),
+      ] },
+      { projectId: 'p-unpaid', stages: [stage(15000.25, 0, 15000.25)] },
+      { projectId: 'p-partly-paid', stages: [stage(20000, 5000.5, 14999.5, 'declined')] },
+    ]);
+
+    const report = await getPaymentStageReport({});
+
+    expect(report.amountsReceivable).toBe(99999.75);
+  });
+
+  it('is zero for fully paid plans', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-paid', stages: [stage(50000, 50000, 0, 'verified')] },
+    ]);
+
+    const report = await getPaymentStageReport({});
+
+    expect(report.amountsReceivable).toBe(0);
+    expect(report.totalPlans).toBe(1);
+  });
+
+  it('leaves out the plans of cancelled projects but still lists them in the plan count', async () => {
+    dashboardMocks.planFind.mockResolvedValue([
+      { projectId: 'p-open', stages: [stage(10000, 0, 10000)] },
+      { projectId: 'p-cancelled', stages: [stage(80000, 0, 80000)] },
+    ]);
+    dashboardMocks.projectDistinct.mockResolvedValue(['p-cancelled']);
+
+    const report = await getPaymentStageReport({});
+
+    expect(dashboardMocks.projectDistinct).toHaveBeenCalledWith('_id', {
+      _id: { $in: ['p-open', 'p-cancelled'] },
+      status: 'cancelled',
+    });
+    expect(report.amountsReceivable).toBe(10000);
+    expect(report.totalPlans).toBe(2);
+  });
+
+  it('skips the project lookup when there are no plans', async () => {
+    dashboardMocks.planFind.mockResolvedValue([]);
+
+    const report = await getPaymentStageReport({ dateFrom: '2026-12-01', dateTo: '2026-12-31' });
+
+    expect(dashboardMocks.projectDistinct).not.toHaveBeenCalled();
+    expect(report.amountsReceivable).toBe(0);
   });
 });
