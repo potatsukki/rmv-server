@@ -90,7 +90,7 @@ describe('Revenue Report PDF', () => {
     const pages = pageTexts(pdf);
     expect(pages).toHaveLength(pageCount(pdf));
     expect(pages.length).toBeGreaterThan(2);
-    const columns = 'Project PaymentRevision FeeOcular FeeTotal Rev';
+    const columns = 'Project PaymentOcular FeeTotal Rev';
     const first = pages.find((text) => text.includes('Amounts in PHP'));
     const others = pages.filter((text) => text !== first);
     expect(first).not.toContain('Verified Payments');
@@ -104,7 +104,7 @@ describe('Revenue Report PDF', () => {
     expect(pages.filter((text) => text.includes('Grand Total (150 payments)'))).toHaveLength(1);
   }, 60_000);
 
-  it('has no Shop Drawing column: an old Shop Drawing payment counts under Project Payment (2026-12-04)', async () => {
+  it('has no Shop Drawing or Revision Fee column: both count under Project Payment (2026-12-04, 2026-12-05)', async () => {
     const receivedAt = '2026-11-28T02:00:00.000Z';
     const base = { source: 'payment' as const, receivedAt, day: manilaDay(receivedAt), customerName: 'Lindsay Tredes', projectNumber: 'PRJ-2026-00095', method: 'gcash' };
     const report = buildRevenueReport([
@@ -115,13 +115,14 @@ describe('Revenue Report PDF', () => {
 
     const [page] = pageTexts(await generateRevenueReportPdf({ report, generatedBy: 'Sean Patrick Reyes (Cashier)', generatedAt: new Date('2026-12-04T07:15:00Z'), logoSrc: null }));
 
-    expect(page).toContain('DateOR No.CustomerProject IDPayment ForMethodProject PaymentRevision FeeOcular FeeTotal Rev');
+    expect(page).toContain('DateOR No.CustomerProject IDPayment ForMethodProject PaymentOcular FeeTotal Rev');
     expect(page).not.toContain('Shop DrawingRevision Fee');
-    // The row keeps its own text and puts the amount in Project Payment, Revision Fee 0, Ocular Fee 0, Total.
+    expect(page).not.toContain('Project PaymentRevision Fee');
+    // Each row keeps its own text and puts the amount in Project Payment, Ocular Fee 0, Total.
     // (The em dash reads back as another character from the PDF stream.)
-    expect(page).toMatch(/Shop Drawing.{1,3}Railings ProjectGCash1,000\.000\.000\.001,000\.00/);
-    expect(page).toContain('Revision Fee (Revision 4)GCash0.001,000.000.001,000.00');
-    // Totals: Project Payment = 5,000 + 1,000 (old Shop Drawing), and the columns add up to Total Rev.
-    expect(page).toContain('November 2026 Totals (3 payments)6,000.001,000.000.007,000.00');
+    expect(page).toMatch(/Shop Drawing.{1,3}Railings ProjectGCash1,000\.000\.001,000\.00/);
+    expect(page).toContain('Revision Fee (Revision 4)GCash1,000.000.001,000.00');
+    // Totals: Project Payment = 5,000 + 1,000 (old Shop Drawing) + 1,000 (revision); the columns add up to Total Rev.
+    expect(page).toContain('November 2026 Totals (3 payments)7,000.000.007,000.00');
   }, 30_000);
 });

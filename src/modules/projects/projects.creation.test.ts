@@ -1878,11 +1878,11 @@ describe('listFabricationStaffWorkload', () => {
     const staff = await listFabricationStaffWorkload();
 
     expect(staff.map((member) => [member._id, member.teamStatus, member.progressPercent])).toEqual([
-      ['rfd', 'finishing', 88], ['qc', 'finishing', 75], ['weld', 'busy', 38], ['cut', 'busy', 25],
+      ['rfd', 'finishing', 90], ['qc', 'finishing', 75], ['weld', 'busy', 35], ['cut', 'busy', 20],
     ]);
     expect(staff[2]).toMatchObject({ currentProjectId: 'p-weld' });
     expect(staff[2]!.activeProjects[0]).toMatchObject({
-      deliveryType: DeliveryType.SHOP_FABRICATED, averagePercent: 38, nearCompletion: false,
+      deliveryType: DeliveryType.SHOP_FABRICATED, averagePercent: 35, nearCompletion: false,
       tracks: [{ itemId: null, title: null, currentStage: 'welding', stageIndex: 3, stageCount: 8 }],
     });
     expect(staff[3]!.activeProjects[0]!.roles).toEqual(['assistant']);
@@ -1907,8 +1907,8 @@ describe('listFabricationStaffWorkload', () => {
 
     const [mark] = await listFabricationStaffWorkload();
 
-    // Railings at Quality Check, Gate in Welding: not eligible yet; (6/8 + 3/8) / 2 = 56%.
-    expect(mark).toMatchObject({ teamStatus: 'busy', currentProjectId: 'p-now', progressPercent: 56 });
+    // Railings at Quality Check, Gate in Welding: not eligible yet; milestones (75 + 35) / 2 = 55%.
+    expect(mark).toMatchObject({ teamStatus: 'busy', currentProjectId: 'p-now', progressPercent: 55 });
     expect(mark!.activeProjects.find((project) => project._id === 'p-now')!.tracks).toEqual([
       expect.objectContaining({ title: 'Railings', currentStage: 'quality_check', stageIndex: 6 }),
       expect.objectContaining({ title: 'Gate', currentStage: 'welding', stageIndex: 3 }),

@@ -4,7 +4,7 @@ import { Types } from 'mongoose';
 import { FabricationUpdate, Holiday, Project, ProjectItem, User } from '../../models/index.js';
 import { AppError, ErrorCode } from '../../utils/appError.js';
 import { FabricationStatus, ProjectStatus } from '../../utils/constants.js';
-import { fabricationProgress, fabricationStageOrder, normalizeFabricationStatus } from '../../utils/fabricationLifecycle.js';
+import { fabricationProgress, fabricationStageOrder, normalizeFabricationStatus, overallFabricationPercent } from '../../utils/fabricationLifecycle.js';
 import { acquireStaffLock, type SalesDayLocks } from '../appointments/sales-day-lock.js';
 
 const TZ = 'Asia/Manila';
@@ -43,7 +43,10 @@ export interface FabricationTrack {
   currentStage: FabricationStatus | null;
   stageIndex: number;
   stageCount: number;
+  /** Fixed percent of the stage (QC = 75 on both lifecycles). */
   progressPercent: number;
+  /** An item without an update of its own: it reads the project-level update (counted once). */
+  shared: boolean;
 }
 
 export interface FabricationTrackProgress {
@@ -54,7 +57,7 @@ export interface FabricationTrackProgress {
   stageIndex: number;
   stageCount: number;
   progressPercent: number;
-  /** Average of the tracks' progress: 100 only when every item is Done. */
+  /** Average of the tracks' percent (shared tracks once): 100 only when every item is Done. */
   averagePercent: number;
   tracks: FabricationTrack[];
 }
@@ -117,12 +120,16 @@ export async function fabricationTrackProgress(
     const projectLevel = latestByTrack.get(trackKey(projectId));
     const items = itemsByProject.get(projectId) || [];
     const statuses = items.length
-      ? items.map((item) => ({ item, status: latestByTrack.get(trackKey(projectId, item.id)) ?? projectLevel }))
-      : [{ item: null, status: projectLevel }];
-    const tracks: FabricationTrack[] = statuses.map(({ item, status }) => ({
+      ? items.map((item) => {
+        const own = latestByTrack.get(trackKey(projectId, item.id));
+        return { item, status: own ?? projectLevel, shared: own === undefined };
+      })
+      : [{ item: null, status: projectLevel, shared: false }];
+    const tracks: FabricationTrack[] = statuses.map(({ item, status, shared }) => ({
       itemId: item?.id ?? null,
       title: item?.title ?? null,
       ...fabricationProgress(status, project.deliveryType),
+      shared,
     }));
     const slowest = tracks.reduce((low, next) => (next.stageIndex < low.stageIndex ? next : low));
     result.set(projectId, {
@@ -130,7 +137,7 @@ export async function fabricationTrackProgress(
       stageIndex: slowest.stageIndex,
       stageCount: slowest.stageCount,
       progressPercent: slowest.progressPercent,
-      averagePercent: Math.round((tracks.reduce((sum, track) => sum + track.stageIndex / track.stageCount, 0) / tracks.length) * 100),
+      averagePercent: overallFabricationPercent(tracks),
       tracks,
       nearCompletion: statuses.every(({ status }) => stageIsNearCompletion(status, project.deliveryType)),
     });

@@ -27,24 +27,24 @@ export interface RevenueReportPdfData {
 /**
  * Amount columns. No Shop Drawing column since 2026-12-04: since Dec 2 the shop drawing is billed in
  * the project costing and paid with the project payments, so older separate Shop Drawing payments
- * are counted under Project Payment (their Payment For still says "Shop Drawing — …").
+ * are counted under Project Payment (their Payment For still says "Shop Drawing — …"). No Revision
+ * Fee column since 2026-12-05: revision fees count under Project Payment too.
  */
 const AMOUNT_COLUMNS: Array<{ key: string; label: string; types: TransactionType[]; width: number }> = [
-  { key: 'project_payment', label: 'Project Payment', types: ['project_payment', 'design_fee'], width: 62 },
-  { key: 'revision_fee', label: 'Revision Fee', types: ['revision_fee'], width: 54 },
+  { key: 'project_payment', label: 'Project Payment', types: ['project_payment', 'design_fee', 'revision_fee'], width: 62 },
   { key: 'ocular_fee', label: 'Ocular Fee', types: ['ocular_fee'], width: 54 },
 ];
 const columnTotal = (column: (typeof AMOUNT_COLUMNS)[number], totals: RevenueTotals) =>
   column.types.reduce((cents, type) => cents + Math.round((totals.byType[type] ?? 0) * 100), 0) / 100;
 const TOTAL_WIDTH = 64;
 // OR No. fits "RMV-2026-00010" with a gap; Method fits "Bank Transfer" on one line. Payment For has
-// the width the Shop Drawing column used.
+// the width the Shop Drawing and Revision Fee columns used.
 const TEXT_COLUMNS = [
   { label: 'Date', width: 56 },
   { label: 'OR No.', width: 70 },
   { label: 'Customer', width: 90 },
   { label: 'Project ID', width: 80 },
-  { label: 'Payment For', width: 203 },
+  { label: 'Payment For', width: 257 },
   { label: 'Method', width: 52 },
 ];
 const TEXT_WIDTH = TEXT_COLUMNS.reduce((sum, column) => sum + column.width, 0);
