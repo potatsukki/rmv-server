@@ -18,6 +18,7 @@ import {
   stageIsNearCompletion, isDeliveryDateUnlocked,
 } from './fabrication-scheduling.js';
 import { ErrorCode } from '../../utils/appError.js';
+import { overallFabricationPercent } from '../../utils/fabricationLifecycle.js';
 import { DeliveryType, FabricationStatus, ProjectStatus } from '../../utils/constants.js';
 
 const NOW = new Date('2026-11-18T10:00:00+08:00'); // Wednesday
@@ -128,13 +129,14 @@ describe('near completion (Quality Check or later)', () => {
     ]);
 
     expect(progress.get('p-1')).toMatchObject({ nearCompletion: false, currentStage: FabricationStatus.WELDING, stageIndex: 3, stageCount: 8 });
-    // One % for the project: the average of its items (Ready for Delivery 7/8 = 88%, Welding 3/8 = 38%).
+    // One % for the project: the average of its items' milestones (Ready for Delivery 90%, Welding 35%).
     expect(progress.get('p-1')?.averagePercent).toBe(63);
     expect(progress.get('p-1')?.tracks).toEqual([
-      { itemId: 'item-a', title: 'Railings', currentStage: FabricationStatus.READY_FOR_DELIVERY, stageIndex: 7, stageCount: 8, progressPercent: 88 },
-      { itemId: 'item-b', title: 'Gate', currentStage: FabricationStatus.WELDING, stageIndex: 3, stageCount: 8, progressPercent: 38 },
+      { itemId: 'item-a', title: 'Railings', currentStage: FabricationStatus.READY_FOR_DELIVERY, stageIndex: 7, stageCount: 8, progressPercent: 90, shared: false },
+      { itemId: 'item-b', title: 'Gate', currentStage: FabricationStatus.WELDING, stageIndex: 3, stageCount: 8, progressPercent: 35, shared: false },
     ]);
-    expect(progress.get('p-3')?.tracks).toEqual([{ itemId: null, title: null, currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6, stageCount: 8, progressPercent: 75 }]);
+    expect(progress.get('p-2')?.tracks).toEqual([{ itemId: 'item-c', title: 'Sink', currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6, stageCount: 8, progressPercent: 75, shared: true }]);
+    expect(progress.get('p-3')?.tracks).toEqual([{ itemId: null, title: null, currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6, stageCount: 8, progressPercent: 75, shared: false }]);
     expect(progress.get('p-2')).toMatchObject({ nearCompletion: true, currentStage: FabricationStatus.QUALITY_CHECK, stageIndex: 6 });
     expect(progress.get('p-3')).toMatchObject({ nearCompletion: true, progressPercent: 75 });
     expect(progress.get('p-4')).toMatchObject({ nearCompletion: false, stageIndex: 0 });
@@ -148,10 +150,43 @@ describe('near completion (Quality Check or later)', () => {
       mocks.updateAggregate.mockReturnValue([latest('p-1', a, 'item-a'), latest('p-1', b, 'item-b')]);
       return (await fabricationTrackProgress([{ _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType: SHOP }])).get('p-1');
     };
-    expect(await run(FabricationStatus.QUALITY_CHECK, FabricationStatus.WELDING)).toMatchObject({ nearCompletion: false, averagePercent: 56 });
+    expect(await run(FabricationStatus.QUALITY_CHECK, FabricationStatus.WELDING)).toMatchObject({ nearCompletion: false, averagePercent: 55 });
     expect(await run(FabricationStatus.QUALITY_CHECK, FabricationStatus.QUALITY_CHECK)).toMatchObject({ nearCompletion: true, averagePercent: 75 });
     expect(await run(FabricationStatus.DONE, FabricationStatus.QUALITY_CHECK)).toMatchObject({ nearCompletion: true, averagePercent: 88 });
     expect(await run(FabricationStatus.DONE, FabricationStatus.DONE)).toMatchObject({ averagePercent: 100 });
+  });
+
+  it('reads fixed milestones: Quality Check is 75% for Delivery AND Installation; items sharing the project-level update count once', async () => {
+    mocks.itemFind.mockReturnValue([
+      { _id: 'item-a', projectId: 'p-1', title: 'Railings' }, { _id: 'item-b', projectId: 'p-1', title: 'Gate' },
+      { _id: 'item-c', projectId: 'p-1', title: 'Grill' },
+    ]);
+    const run = async (deliveryType: string, rows: ReturnType<typeof latest>[]) => {
+      mocks.updateAggregate.mockReturnValue(rows);
+      return (await fabricationTrackProgress([{ _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType }])).get('p-1')!;
+    };
+    const site = DeliveryType.ON_SITE_INSTALLATION;
+    const onSite = await run(site, [latest('p-1', FabricationStatus.QUALITY_CHECK)]);
+    expect(onSite.tracks.map((track) => [track.progressPercent, track.shared])).toEqual([[75, true], [75, true], [75, true]]);
+    expect(onSite).toMatchObject({ averagePercent: 75, progressPercent: 75, nearCompletion: true });
+    expect((await run(SHOP, [latest('p-1', FabricationStatus.QUALITY_CHECK)])).averagePercent).toBe(75);
+    // On-site milestones: Preparing Materials 10, Welding / Assembly 40, Finishing 65, Installation 90.
+    const steps = [FabricationStatus.FABRICATION, FabricationStatus.WELDING_ASSEMBLY, FabricationStatus.FINISHING, FabricationStatus.INSTALLATION, FabricationStatus.DONE];
+    const percents = [];
+    for (const step of steps) percents.push((await run(site, [latest('p-1', step)])).averagePercent);
+    expect(percents).toEqual([10, 40, 65, 90, 100]);
+    // Two items read the project-level Welding (35%) once; Railings has its own Done (100%) -> (100 + 35) / 2.
+    const shared = await run(SHOP, [latest('p-1', FabricationStatus.WELDING), latest('p-1', FabricationStatus.DONE, 'item-a')]);
+    expect(shared.tracks.map((track) => track.shared)).toEqual([false, true, true]);
+    expect(shared.averagePercent).toBe(68);
+    expect(shared).toMatchObject({ currentStage: FabricationStatus.WELDING, progressPercent: 35, nearCompletion: false });
+  });
+
+  it('never reads 100% until every item is Done', () => {
+    expect(overallFabricationPercent([...Array(199)].map(() => ({ progressPercent: 100 })).concat({ progressPercent: 90 }))).toBe(99);
+    expect(overallFabricationPercent([{ progressPercent: 100 }, { progressPercent: 100 }])).toBe(100);
+    expect(overallFabricationPercent([{ progressPercent: 100, shared: true }, { progressPercent: 100, shared: true }])).toBe(100);
+    expect(overallFabricationPercent([])).toBe(0);
   });
 
   it('is not near completion while an item has no update yet', async () => {
