@@ -46,6 +46,9 @@ vi.mock('../config/config.service.js', () => ({
   getPaymentActivationConfig: mockGetPaymentActivationConfig,
 }));
 
+// Monthly Revenue = the Revenue Report's rows (2026-12-05); covered on a real DB in dashboard-revenue.integration.test.ts.
+vi.mock('./revenue-report.service.js', () => ({ loadRevenueRows: vi.fn(async () => []) }));
+
 vi.mock('../../models/index.js', () => ({
   Project: { countDocuments: dashboardMocks.projectCount, find: dashboardMocks.projectFind, distinct: dashboardMocks.projectDistinct },
   Payment: { countDocuments: dashboardMocks.paymentCount, aggregate: dashboardMocks.paymentAggregate, distinct: dashboardMocks.paymentDistinct },

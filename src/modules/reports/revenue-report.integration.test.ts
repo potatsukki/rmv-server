@@ -181,7 +181,7 @@ describe.runIf(Boolean(MONGO_URI))('Revenue Report on a real database', () => {
 
   it('prints the report as a PDF', async () => {
     const report = await getRevenueReport({ dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'day' });
-    const pdf = await generateRevenueReportPdf({ report, generatedBy: 'Sean Patrick Reyes (Cashier)', generatedAt: new Date() });
+    const pdf = await generateRevenueReportPdf({ report, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date() });
     expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
   }, 30_000);
 });

@@ -6,6 +6,7 @@ import {
   type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
 } from '../modules/reports/revenue-report.js';
 import type { TransactionType } from '../modules/payments/transactions.service.js';
+import type { RevenueReportAuthor } from '../modules/reports/revenue-report.service.js';
 
 /**
  * Revenue Report PDF (2026-12-04), laid out like the user's sample: title, date range and Group By on
@@ -18,7 +19,7 @@ const TZ = 'Asia/Manila';
 
 export interface RevenueReportPdfData {
   report: RevenueReport;
-  generatedBy: string;
+  generatedBy: RevenueReportAuthor;
   generatedAt: Date;
   /** data: URI of the RMV logo; the report prints without it when missing. */
   logoSrc?: string | null;
@@ -31,21 +32,20 @@ export interface RevenueReportPdfData {
  * Fee column since 2026-12-05: revision fees count under Project Payment too.
  */
 const AMOUNT_COLUMNS: Array<{ key: string; label: string; types: TransactionType[]; width: number }> = [
-  { key: 'project_payment', label: 'Project Payment', types: ['project_payment', 'design_fee', 'revision_fee'], width: 62 },
-  { key: 'ocular_fee', label: 'Ocular Fee', types: ['ocular_fee'], width: 54 },
+  { key: 'project_payment', label: 'Project Payment', types: ['project_payment', 'design_fee', 'revision_fee'], width: 80 },
+  { key: 'ocular_fee', label: 'Ocular Fee', types: ['ocular_fee'], width: 74 },
 ];
 const columnTotal = (column: (typeof AMOUNT_COLUMNS)[number], totals: RevenueTotals) =>
   column.types.reduce((cents, type) => cents + Math.round((totals.byType[type] ?? 0) * 100), 0) / 100;
-const TOTAL_WIDTH = 64;
-// OR No. fits "RMV-2026-00010" with a gap; Method fits "Bank Transfer" on one line. Payment For has
-// the width the Shop Drawing and Revision Fee columns used.
+const TOTAL_WIDTH = 80;
+// The 785 pt table fits the printable width of landscape A4. Descriptions and names wrap within their columns.
 const TEXT_COLUMNS = [
-  { label: 'Date', width: 56 },
+  { label: 'Date', width: 53 },
   { label: 'OR No.', width: 70 },
-  { label: 'Customer', width: 90 },
-  { label: 'Project ID', width: 80 },
-  { label: 'Payment For', width: 257 },
-  { label: 'Method', width: 52 },
+  { label: 'Customer', width: 113 },
+  { label: 'Project ID', width: 86 },
+  { label: 'Payment For', width: 164 },
+  { label: 'Method', width: 65 },
 ];
 const TEXT_WIDTH = TEXT_COLUMNS.reduce((sum, column) => sum + column.width, 0);
 
@@ -55,7 +55,7 @@ const plural = (count: number) => `${count} ${count === 1 ? 'payment' : 'payment
 const wholeWords = (word: string) => [word];
 
 const s = StyleSheet.create({
-  page: { paddingTop: 30, paddingBottom: 40, paddingHorizontal: 28, fontFamily: 'Helvetica', fontSize: 7.5, color: '#111' },
+  page: { paddingTop: 30, paddingBottom: 40, paddingHorizontal: 28, fontFamily: 'Helvetica', fontSize: 8.25, color: '#111' },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 },
   title: { fontSize: 20, fontFamily: 'Helvetica-Bold', marginBottom: 4 },
   meta: { fontSize: 11, marginBottom: 1.5 },
@@ -65,18 +65,25 @@ const s = StyleSheet.create({
   logo: { width: 132, height: 50.655 },
   address: { fontSize: 8, marginTop: 3, textAlign: 'center' },
   groupTitle: { fontSize: 10, fontFamily: 'Helvetica-Bold', textDecoration: 'underline', marginTop: 9, marginBottom: 4 },
-  columnHeader: { flexDirection: 'row', borderBottomWidth: 0.8, borderBottomColor: '#222', paddingBottom: 2, marginBottom: 1 },
-  headCell: { fontFamily: 'Helvetica-Bold', fontSize: 7.5, paddingRight: 3 },
-  row: { flexDirection: 'row', paddingVertical: 2.2, borderBottomWidth: 0.3, borderBottomColor: '#e2e2e2' },
-  cell: { paddingRight: 3 },
+  columnHeader: { flexDirection: 'row', borderBottomWidth: 0.8, borderBottomColor: '#222', paddingVertical: 3, backgroundColor: '#f3f3f3' },
+  headCell: { fontFamily: 'Helvetica-Bold', fontSize: 8.25, paddingHorizontal: 4 },
+  row: { flexDirection: 'row', paddingVertical: 3, borderBottomWidth: 0.3, borderBottomColor: '#e2e2e2' },
+  cell: { paddingHorizontal: 4 },
   muted: { color: '#8a8a8a' },
-  small: { fontSize: 6.5, color: '#555' },
+  small: { fontSize: 7, color: '#555' },
   right: { textAlign: 'right' },
-  totalsRow: { flexDirection: 'row', borderTopWidth: 0.9, borderTopColor: '#222', paddingTop: 2.5, marginTop: 1 },
+  totalsRow: { flexDirection: 'row', borderTopWidth: 0.9, borderTopColor: '#222', paddingVertical: 3, marginTop: 1 },
   bold: { fontFamily: 'Helvetica-Bold' },
   grandRow: { flexDirection: 'row', borderTopWidth: 1.6, borderTopColor: '#111', paddingVertical: 4, marginTop: 12, backgroundColor: '#efefef' },
   empty: { fontSize: 9, color: '#555', textAlign: 'center', paddingVertical: 14 },
   note: { fontSize: 7.5, color: '#555', marginTop: 6 },
+  signature: { marginTop: 30, marginLeft: 7, width: 172 },
+  preparedBy: { fontFamily: 'Helvetica-Bold', fontSize: 9.5 },
+  signerName: {
+    marginTop: 30, borderTopWidth: 0.7, borderTopColor: '#222', paddingTop: 3,
+    fontFamily: 'Helvetica-Bold', fontSize: 10, textAlign: 'center',
+  },
+  signerRole: { marginTop: 2, fontSize: 8, color: '#555', textAlign: 'center' },
   running: { position: 'absolute', top: 13, left: 28, right: 28, fontSize: 7, color: '#666' },
   footer: {
     position: 'absolute', bottom: 16, left: 28, right: 28, flexDirection: 'row', justifyContent: 'space-between',
@@ -185,7 +192,21 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
   const generatedAt = formatInTimeZone(data.generatedAt, TZ, 'MMM d, yyyy, h:mm a');
   // Page each group starts on, filled in while the PDF is paged (see GroupSection).
   const startPages = new Map<string, number>();
-  const grandTotal = <TotalsRow label={`Grand Total (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />;
+  const reportEnd = (
+    <View wrap={false}>
+      <TotalsRow label={`Grand Total (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />
+      {report.rowLimitReached ? (
+        <Text style={s.note}>
+          Showing the first {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
+        </Text>
+      ) : null}
+      <View style={s.signature}>
+        <Text style={s.preparedBy}>Prepared by</Text>
+        <Text style={s.signerName} hyphenationCallback={wholeWords}>{data.generatedBy.name}</Text>
+        {data.generatedBy.role ? <Text style={s.signerRole}>{data.generatedBy.role}</Text> : null}
+      </View>
+    </View>
+  );
 
   return (
     <Document title={`Revenue Report ${range}`} author="RMV Stainless Steel Fabrication" subject="Revenue Report">
@@ -212,7 +233,7 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
         {report.groups.length === 0 ? (
           <>
             <Text style={s.empty}>No verified payments in this date range.</Text>
-            {grandTotal}
+            {reportEnd}
           </>
         ) : null}
 
@@ -221,18 +242,12 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
             key={group.key}
             group={group}
             startPages={startPages}
-            trailing={index === report.groups.length - 1 ? grandTotal : undefined}
+            trailing={index === report.groups.length - 1 ? reportEnd : undefined}
           />
         ))}
 
-        {report.rowLimitReached ? (
-          <Text style={s.note}>
-            Showing the first {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
-          </Text>
-        ) : null}
-
         <View style={s.footer} fixed>
-          <Text>Generated by {data.generatedBy} on {generatedAt}</Text>
+          <Text>{generatedAt}</Text>
           <Text render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`} />
         </View>
       </Page>

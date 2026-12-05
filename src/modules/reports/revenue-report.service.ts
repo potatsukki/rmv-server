@@ -123,10 +123,14 @@ export async function getRevenueReport(query: { dateFrom: string; dateTo: string
   return buildRevenueReport(await loadRevenueRows(query.dateFrom, query.dateTo), query);
 }
 
-/** "Sean Patrick Reyes (Cashier)" for the PDF footer. */
-export async function describeReportAuthor(userId?: string, roles: readonly string[] = []): Promise<string> {
+export interface RevenueReportAuthor {
+  name: string;
+  role: string;
+}
+
+export async function describeReportAuthor(userId?: string, roles: readonly string[] = []): Promise<RevenueReportAuthor> {
   const user = userId ? await User.findById(userId).select('firstName lastName').lean() : null;
   const name = fullName(user) || 'RMV staff';
   const role = roles.includes(Role.ADMIN) ? 'Admin' : roles.includes(Role.CASHIER) ? 'Cashier' : '';
-  return role ? `${name} (${role})` : name;
+  return { name, role };
 }
