@@ -1,12 +1,13 @@
 import { z } from 'zod';
-import { REVENUE_GROUP_BY, REVENUE_REPORT_MAX_DAYS, daysBetween, isCalendarDay } from './revenue-report.js';
+import { REVENUE_GROUP_BY, REVENUE_REPORT_MAX_DAYS, daysBetween, isCalendarDay, manilaDay } from './revenue-report.js';
 
 const reportDay = z.string().refine(isCalendarDay, 'Use a real date as YYYY-MM-DD');
 // The range checks only judge two valid days; a bad day already has its own message.
 const validDays = (query: { dateFrom?: string; dateTo?: string }) =>
   isCalendarDay(String(query.dateFrom)) && isCalendarDay(String(query.dateTo));
 
-// ── Admin/Cashier: Revenue Report (GET /reports/revenue-report and /pdf) ──
+// ── Admin/Cashier: Revenue Report (GET /reports/revenue-report and /pdf, same checks for screen and PDF) ──
+// From..To in Manila days, today and earlier only (2026-12-05).
 export const revenueReportQuerySchema = z.object({
   dateFrom: reportDay,
   dateTo: reportDay,
@@ -14,6 +15,10 @@ export const revenueReportQuerySchema = z.object({
 })
   .refine((query) => !validDays(query) || query.dateFrom <= query.dateTo, {
     message: 'The From date must be on or before the To date',
+    path: ['dateTo'],
+  })
+  .refine((query) => !validDays(query) || query.dateTo <= manilaDay(new Date()), {
+    message: 'Dates cannot be in the future',
     path: ['dateTo'],
   })
   .refine((query) => !validDays(query) || daysBetween(query.dateFrom, query.dateTo) <= REVENUE_REPORT_MAX_DAYS, {

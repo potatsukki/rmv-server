@@ -72,11 +72,38 @@ describe('Revenue Report PDF', () => {
     expect(pageCount(pdf)).toBe(1);
   }, 30_000);
 
-  it('renders an empty range without the logo', async () => {
+  // 2026-12-05: newest period first, the current one marked To Date, periods without payments with P0.
+  it('lists periods newest first, marks the current one To Date and prints empty periods with P0', async () => {
+    const report = buildRevenueReport(rows(2), { dateFrom: '2026-11-16', dateTo: '2026-12-05', groupBy: 'week' }, undefined, { today: '2026-12-05' });
+    const text = pageTexts(await generateRevenueReportPdf({ report, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z') })).join('');
+    const order = ['Nov 30 - Dec 5, 2026 (To Date)', 'Nov 23 - Nov 29, 2026', 'Nov 16 - Nov 22, 2026']
+      .map((label) => text.indexOf(label));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(text).toContain('No verified payments.');
+    expect(text).toContain('Nov 16 - Nov 22, 2026 Totals (0 payments)');
+  }, 30_000);
+
+  it('renders an empty range without the logo: the empty message, P0 Grand Total and the signature', async () => {
     const pdf = await generateRevenueReportPdf({ ...pdfData(0), logoSrc: null });
     expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
     expect(pageCount(pdf)).toBe(1);
-    expect(pageTexts(pdf)[0]).toMatch(/Grand Total \(0 payments\).*Prepared bySean Patrick ReyesCashier/);
+    expect(pageTexts(pdf)[0]).toMatch(/No verified payments in this date range\.Grand Total \(0 payments\)0\.000\.000\.00Prepared bySean Patrick ReyesCashier/);
+  }, 30_000);
+
+  // 2026-12-05: the dates covered and the time the PDF was made are two lines (a Nov 30 payment stays in November).
+  it('shows the coverage apart from the generation time, and "Month to date" only for the 1st of this month to today', async () => {
+    const author = { generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z'), logoSrc: null };
+    const nov30 = rows(1).map((row) => ({ ...row, receivedAt: '2026-11-30T15:59:59.000Z', day: '2026-11-30' }));
+    const november = buildRevenueReport(nov30, { dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' }, undefined, { today: '2026-12-05' });
+    const [novPage] = pageTexts(await generateRevenueReportPdf({ report: november, ...author }));
+    expect(novPage).toContain('Date range: 11/01/2026 - 11/30/2026Group By: MonthGenerated: Dec 5, 2026, 3:00 PM');
+    expect(novPage).toContain('November 2026 Totals (1 payment)');
+    expect(novPage).not.toContain('Month to date');
+
+    const monthToDate = buildRevenueReport(rows(4), { dateFrom: '2026-12-01', dateTo: '2026-12-05', groupBy: 'day' }, undefined, { today: '2026-12-05' });
+    const mtdPage = pageTexts(await generateRevenueReportPdf({ report: monthToDate, ...author })).join('');
+    expect(mtdPage).toContain('Date range: 12/01/2026 - 12/05/2026  (Month to date)Group By: DayGenerated: Dec 5, 2026, 3:00 PM');
   }, 30_000);
 
   it('continues on more pages for a long report', async () => {

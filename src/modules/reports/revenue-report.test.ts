@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { TRANSACTION_TYPES } from '../payments/transactions.service.js';
 import {
   addDays, buildRevenueReport, daysBetween, formatDaySpan, formatMethod, formatReportDay, isCalendarDay,
-  manilaDay, manilaRangeBounds, revenueBucket, revenueReportFileName, weekStart, type RevenueRow,
+  manilaDay, manilaRangeBounds, revenueBucket, revenuePeriodStarts, revenueReportFileName, isMonthToDate, weekStart, type RevenueRow,
 } from './revenue-report.js';
 
 // Revenue Report (2026-12-04). Calendar used below: 2026-12-01 is a Tuesday, so the week of
@@ -133,12 +133,15 @@ describe('buildRevenueReport', () => {
     ids: group.rows.map((item) => item.id), revenue: group.totals.revenue, count: group.totals.count,
   }));
 
-  it('Day: groups by Manila day in time order, leaves out days without payments and totals in centavos', () => {
+  it('Day: groups by Manila day in time order, lists days without payments with P0 and totals in centavos', () => {
     const report = buildRevenueReport(rows, { ...range, groupBy: 'day' });
     expect(summary(report)).toEqual([
       { key: '2026-12-01', label: 'Tuesday, December 1, 2026', from: '2026-12-01', to: '2026-12-01', ids: ['c', 'a'], revenue: 11_500.4, count: 2 },
       { key: '2026-12-02', label: 'Wednesday, December 2, 2026', from: '2026-12-02', to: '2026-12-02', ids: ['b'], revenue: 1_000.2, count: 1 },
+      { key: '2026-12-03', label: 'Thursday, December 3, 2026', from: '2026-12-03', to: '2026-12-03', ids: [], revenue: 0, count: 0 },
       { key: '2026-12-04', label: 'Friday, December 4, 2026', from: '2026-12-04', to: '2026-12-04', ids: ['d'], revenue: 500, count: 1 },
+      { key: '2026-12-05', label: 'Saturday, December 5, 2026', from: '2026-12-05', to: '2026-12-05', ids: [], revenue: 0, count: 0 },
+      { key: '2026-12-06', label: 'Sunday, December 6, 2026', from: '2026-12-06', to: '2026-12-06', ids: [], revenue: 0, count: 0 },
       { key: '2026-12-07', label: 'Monday, December 7, 2026', from: '2026-12-07', to: '2026-12-07', ids: ['e', 'f'], revenue: 0.3, count: 2 },
     ]);
     expect(report.totals).toEqual({
@@ -173,26 +176,106 @@ describe('buildRevenueReport', () => {
     ]);
   });
 
-  it('lists at most the row limit, but the totals still count every payment', () => {
-    const report = buildRevenueReport(rows, { ...range, groupBy: 'day' }, 3);
+  it('lists at most the row limit (the newest rows), but the totals still count every payment', () => {
+    const report = buildRevenueReport(rows, { ...range, groupBy: 'week' }, 3);
     expect(summary(report).map(({ ids, revenue, count }) => ({ ids, revenue, count }))).toEqual([
-      { ids: ['c', 'a'], revenue: 11_500.4, count: 2 },
-      { ids: ['b'], revenue: 1_000.2, count: 1 },
-      { ids: [], revenue: 500, count: 1 },
-      { ids: [], revenue: 0.3, count: 2 },
+      { ids: ['d'], revenue: 13_000.6, count: 4 },
+      { ids: ['e', 'f'], revenue: 0.3, count: 2 },
     ]);
     expect(report).toMatchObject({ rowCount: 3, rowLimitReached: true, totals: { revenue: 13_000.9, count: 6 } });
   });
 
-  it('is empty, with zero totals, when no payment was received', () => {
-    expect(buildRevenueReport([], { ...range, groupBy: 'month' })).toEqual({
+  it('is P0 with no periods listed when no payment was received (the "no verified payments" message shows)', () => {
+    expect(buildRevenueReport([], { ...range, groupBy: 'month' }, undefined, { today: '2026-12-07' })).toEqual({
       dateFrom: '2026-12-01',
       dateTo: '2026-12-07',
       groupBy: 'month',
+      today: '2026-12-07',
       totals: { revenue: 0, count: 0, byType: Object.fromEntries(TRANSACTION_TYPES.map((type) => [type, 0])), byMethod: [] },
       groups: [],
       rowCount: 0,
       rowLimitReached: false,
     });
+  });
+
+  it('marks only the period holding today as To Date, and only when the report ends today', () => {
+    const toDate = (dateTo: string, today: string) => buildRevenueReport(rows, { dateFrom: '2026-11-01', dateTo, groupBy: 'month' }, undefined, { today })
+      .groups.map((group) => `${group.key}:${group.toDate}`);
+    expect(toDate('2026-12-07', '2026-12-07')).toEqual(['2026-11:false', '2026-12:true']);
+    expect(toDate('2026-12-07', '2026-12-20')).toEqual(['2026-11:false', '2026-12:false']); // a past range
+  });
+
+  it('leaves empty periods out of very long ranges (more than 62 periods), keeping the ones with payments', () => {
+    const report = buildRevenueReport(rows, { dateFrom: '2026-01-01', dateTo: '2026-12-07', groupBy: 'day' }, undefined, { today: '2026-12-07' });
+    expect(report.groups.map((group) => group.key)).toEqual(['2026-12-01', '2026-12-02', '2026-12-04', '2026-12-07']);
+    const oneRow = rows.slice(0, 1);
+    expect(buildRevenueReport(oneRow, { dateFrom: '2026-10-01', dateTo: '2026-12-01', groupBy: 'day' }).groups).toHaveLength(62);
+  });
+
+  it('gives the same Grand Total for every grouping of one range', () => {
+    const totals = (['day', 'week', 'month', 'year'] as const).map((groupBy) => {
+      const report = buildRevenueReport(rows, { ...range, groupBy });
+      return [report.totals.revenue, report.groups.reduce((sum, group) => sum + group.totals.count, 0)];
+    });
+    expect(new Set(totals.map(String)).size).toBe(1);
+  });
+});
+
+describe('Month to date and month ends (2026-12-05 spec, today fixed at Sat Dec 5, 2026 in Manila)', () => {
+  const row = (id: string, receivedAt: string, amount: number): RevenueRow => ({
+    id, source: 'payment', receivedAt, day: manilaDay(receivedAt), customerName: 'Ivy Cruz', type: 'project_payment',
+    description: 'Progress Payment', method: 'cash', amount,
+  });
+  // Nov 30, 11:59:59 PM and Dec 1, 12:00:00 AM in Manila (both Nov 30 in UTC).
+  const beforeMidnight = row('nov30', '2026-11-30T15:59:59.000Z', 5000);
+  const afterMidnight = row('dec1', '2026-11-30T16:00:00.000Z', 7000);
+  const dec4 = row('dec4', '2026-12-04T02:00:00.000Z', 1000);
+  const today = '2026-12-05';
+
+  it('names Dec 1-5 on Dec 5 "Month to date"; other ranges are not', () => {
+    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: today }, today)).toBe(true);
+    expect(isMonthToDate({ dateFrom: '2026-11-01', dateTo: '2026-11-30' }, today)).toBe(false);
+    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: '2026-12-04' }, today)).toBe(false);
+    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: '2026-12-31' }, '2027-01-01')).toBe(false);
+  });
+
+  it('puts a payment just before Manila midnight in November and one just after in December', () => {
+    expect([beforeMidnight.day, afterMidnight.day]).toEqual(['2026-11-30', '2026-12-01']);
+    // The database query bounds for Nov 1-30 end at Nov 30 11:59:59.999 PM Manila.
+    const november = manilaRangeBounds('2026-11-01', '2026-11-30');
+    expect(new Date(beforeMidnight.receivedAt) <= november.$lte).toBe(true);
+    expect(new Date(afterMidnight.receivedAt) <= november.$lte).toBe(false);
+    const monthly = buildRevenueReport([beforeMidnight, afterMidnight, dec4], { dateFrom: '2026-11-01', dateTo: today, groupBy: 'month' }, undefined, { today });
+    expect(monthly.groups.map((group) => [group.key, group.rows.map((item) => item.id), group.totals.revenue])).toEqual([
+      ['2026-11', ['nov30'], 5000], ['2026-12', ['dec1', 'dec4'], 8000],
+    ]);
+  });
+
+  it('default Dec 1-5: Daily lists Dec 1 to Dec 5 (P0 days included), Monthly one December group for Dec 1-5, same Grand Total', () => {
+    const rows = [afterMidnight, dec4];
+    const daily = buildRevenueReport(rows, { dateFrom: '2026-12-01', dateTo: today, groupBy: 'day' }, undefined, { today });
+    expect(daily.groups.map((group) => `${group.key}:${group.totals.revenue}${group.toDate ? ':to-date' : ''}`)).toEqual([
+      '2026-12-01:7000', '2026-12-02:0', '2026-12-03:0', '2026-12-04:1000', '2026-12-05:0:to-date',
+    ]);
+    const monthly = buildRevenueReport(rows, { dateFrom: '2026-12-01', dateTo: today, groupBy: 'month' }, undefined, { today });
+    expect(monthly.groups.map((group) => [group.label, group.dateFrom, group.dateTo, group.toDate])).toEqual([['December 2026', '2026-12-01', '2026-12-05', true]]);
+    expect(monthly.totals.revenue).toBe(daily.totals.revenue);
+  });
+
+  it('a full past month (Nov 1-30 on Dec 5, Dec 1-31 on Jan 1) is a whole month, not To Date', () => {
+    const november = buildRevenueReport([beforeMidnight], { dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' }, undefined, { today });
+    expect(november.groups.map((group) => [group.label, group.dateFrom, group.dateTo, group.toDate])).toEqual([['November 2026', '2026-11-01', '2026-11-30', false]]);
+    const december = buildRevenueReport([afterMidnight, dec4], { dateFrom: '2026-12-01', dateTo: '2026-12-31', groupBy: 'month' }, undefined, { today: '2027-01-01' });
+    expect(december.groups.map((group) => [group.dateFrom, group.dateTo, group.toDate, group.totals.revenue])).toEqual([['2026-12-01', '2026-12-31', false, 8000]]);
+  });
+});
+
+describe('revenuePeriodStarts', () => {
+  it('lists every period of the range oldest first, the first one cut to the From date', () => {
+    expect(revenuePeriodStarts('2026-11-18', '2026-12-05', 'week')).toEqual(['2026-11-18', '2026-11-23', '2026-11-30']);
+    expect(revenuePeriodStarts('2025-11-15', '2026-02-02', 'month')).toEqual(['2025-11-15', '2025-12-01', '2026-01-01', '2026-02-01']);
+    expect(revenuePeriodStarts('2024-06-01', '2026-12-05', 'year')).toEqual(['2024-06-01', '2025-01-01', '2026-01-01']);
+    expect(revenuePeriodStarts('2026-12-30', '2027-01-02', 'day')).toEqual(['2026-12-30', '2026-12-31', '2027-01-01', '2027-01-02']);
+    expect(revenuePeriodStarts('2026-01-01', '2026-12-31', 'day', 5)).toHaveLength(5);
   });
 });

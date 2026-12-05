@@ -19,6 +19,8 @@ export type RevenueGroupBy = (typeof REVENUE_GROUP_BY)[number];
 export const REVENUE_REPORT_ROW_LIMIT = 5000;
 /** A range may cover at most about ten years. */
 export const REVENUE_REPORT_MAX_DAYS = 3660;
+/** Up to this many days/weeks/months/years, periods without payments are listed with P0 (same as the web graph's bar limit). */
+export const REVENUE_REPORT_ZERO_PERIOD_LIMIT = 62;
 
 export interface RevenueRow {
   id: string;
@@ -57,6 +59,8 @@ export interface RevenueGroup {
   /** The part of this day/week/month/year inside the report range. */
   dateFrom: string;
   dateTo: string;
+  /** The current day/week/month/year, still running (it holds today and the report ends today). */
+  toDate: boolean;
   totals: RevenueTotals;
   rows: RevenueRow[];
 }
@@ -65,6 +69,8 @@ export interface RevenueReport {
   dateFrom: string;
   dateTo: string;
   groupBy: RevenueGroupBy;
+  /** Today in Manila when the report was made. */
+  today: string;
   totals: RevenueTotals & { byMethod: RevenueMethodTotal[] };
   groups: RevenueGroup[];
   /** Rows listed in the groups (at most REVENUE_REPORT_ROW_LIMIT). */
@@ -121,6 +127,38 @@ export function weekStart(day: string): string {
 function lastDayOfMonth(month: string): string {
   const [year, monthNumber] = month.split('-').map(Number) as [number, number];
   return toDay(new Date(Date.UTC(year, monthNumber, 0)));
+}
+
+/** "2026-12" moved by whole months ("2026-12", -11 -> "2026-01"). */
+function addMonths(month: string, months: number): string {
+  const [year, monthNumber] = month.split('-').map(Number) as [number, number];
+  return toDay(new Date(Date.UTC(year, monthNumber - 1 + months, 1))).slice(0, 7);
+}
+
+/** The first day of the day/week/month/year holding the day. */
+export function periodStart(day: string, groupBy: RevenueGroupBy): string {
+  if (groupBy === 'week') return weekStart(day);
+  if (groupBy === 'month') return `${day.slice(0, 7)}-01`;
+  if (groupBy === 'year') return `${day.slice(0, 4)}-01-01`;
+  return day;
+}
+
+/** "Month to date": the 1st of today's month through today (Manila), the range the report opens with. */
+export function isMonthToDate(range: { dateFrom: string; dateTo: string }, today: string): boolean {
+  return range.dateTo === today && range.dateFrom === `${today.slice(0, 7)}-01`;
+}
+
+/** The first day of every day/week/month/year in the range, oldest first (stops after `limit`). */
+export function revenuePeriodStarts(dateFrom: string, dateTo: string, groupBy: RevenueGroupBy, limit = Infinity): string[] {
+  const starts: string[] = [];
+  for (let start = periodStart(dateFrom, groupBy); start <= dateTo && starts.length < limit;) {
+    starts.push(start > dateFrom ? start : dateFrom);
+    start = groupBy === 'week' ? addDays(start, 7)
+      : groupBy === 'month' ? `${addMonths(start.slice(0, 7), 1)}-01`
+        : groupBy === 'year' ? `${Number(start.slice(0, 4)) + 1}-01-01`
+          : addDays(start, 1);
+  }
+  return starts;
 }
 
 const later = (a: string, b: string) => (a > b ? a : b);
@@ -221,19 +259,39 @@ const toPesos = (totals: CentTotals): RevenueTotals => ({
   byType: Object.fromEntries(TRANSACTION_TYPES.map((type) => [type, totals.byType[type] / 100])) as Record<TransactionType, number>,
 });
 
-/** Sorts the rows by time, groups them and adds the totals. Empty days/weeks/months are left out. */
+/**
+ * Sorts the rows by time, groups them and adds the totals. Groups are oldest first (the graph's order;
+ * the table and PDF list them newest first). Up to REVENUE_REPORT_ZERO_PERIOD_LIMIT periods, a period
+ * without payments is still listed with P0; on longer ranges empty periods are left out.
+ * When the rows exceed the row limit, the newest rows are listed; totals always count every payment.
+ */
 export function buildRevenueReport(
   rows: RevenueRow[],
   query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy },
   rowLimit = REVENUE_REPORT_ROW_LIMIT,
+  context: { today?: string } = {},
 ): RevenueReport {
+  const today = context.today ?? manilaDay(new Date());
   const sorted = [...rows].sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || a.id.localeCompare(b.id));
   const total = emptyCents();
   const byMethod = new Map<string, { cents: number; count: number }>();
   const groups = new Map<string, { group: Omit<RevenueGroup, 'totals'>; cents: CentTotals }>();
+  const newGroup = (bucket: ReturnType<typeof revenueBucket>) => ({
+    group: { ...bucket, toDate: bucket.dateTo === today && query.dateTo === today, rows: [] as RevenueRow[] },
+    cents: emptyCents(),
+  });
+  const periods = revenuePeriodStarts(query.dateFrom, query.dateTo, query.groupBy, REVENUE_REPORT_ZERO_PERIOD_LIMIT + 1);
+  // No payment at all: no P0 periods, so the screen and PDF show their "no verified payments" message.
+  if (sorted.length > 0 && periods.length <= REVENUE_REPORT_ZERO_PERIOD_LIMIT) {
+    for (const start of periods) {
+      const bucket = revenueBucket(start, query.groupBy, query.dateFrom, query.dateTo);
+      groups.set(bucket.key, newGroup(bucket));
+    }
+  }
+  const firstListed = Math.max(0, sorted.length - rowLimit);
   let listed = 0;
 
-  for (const row of sorted) {
+  for (const [index, row] of sorted.entries()) {
     addRow(total, row);
     const method = row.method || 'unspecified';
     const methodTotal = byMethod.get(method) ?? { cents: 0, count: 0 };
@@ -244,11 +302,11 @@ export function buildRevenueReport(
     const bucket = revenueBucket(row.day, query.groupBy, query.dateFrom, query.dateTo);
     let entry = groups.get(bucket.key);
     if (!entry) {
-      entry = { group: { ...bucket, rows: [] }, cents: emptyCents() };
+      entry = newGroup(bucket);
       groups.set(bucket.key, entry);
     }
     addRow(entry.cents, row);
-    if (listed < rowLimit) {
+    if (index >= firstListed) {
       entry.group.rows.push(row);
       listed += 1;
     }
@@ -258,13 +316,16 @@ export function buildRevenueReport(
     dateFrom: query.dateFrom,
     dateTo: query.dateTo,
     groupBy: query.groupBy,
+    today,
     totals: {
       ...toPesos(total),
       byMethod: [...byMethod.entries()]
         .map(([method, entry]) => ({ method, amount: entry.cents / 100, count: entry.count }))
         .sort((a, b) => b.amount - a.amount),
     },
-    groups: [...groups.values()].map(({ group, cents }) => ({ ...group, totals: toPesos(cents) })),
+    groups: [...groups.values()]
+      .sort((a, b) => a.group.dateFrom.localeCompare(b.group.dateFrom))
+      .map(({ group, cents }) => ({ ...group, totals: toPesos(cents) })),
     rowCount: listed,
     rowLimitReached: listed < sorted.length,
   };

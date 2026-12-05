@@ -67,6 +67,7 @@ describe.runIf(Boolean(MONGO_URI))('Revenue Report on a real database', () => {
       // Out of range, not received, or bad data.
       payment({ stageId: `revision-fee-${projectId}`, amountPaid: 700, verifiedAt: at('2026-11-30T15:59:59.999Z') }), // 11:59 PM Nov 30
       payment({ stageId: 'stage-down', amountPaid: 300, verifiedAt: at('2026-12-04T16:00:00.000Z') }), // 12:00 AM Dec 5
+      payment({ stageId: 'stage-down', amountPaid: 4000, verifiedAt: at('2026-12-05T16:00:00.000Z') }), // 12:00 AM Dec 6 (bad clock): never in a Dec 5 report
       payment({ stageId: 'stage-down', method: 'gcash', amountPaid: 2000, status: 'proof_submitted', verifiedBy: undefined, createdAt: at('2026-12-02T01:00:00Z') }),
       payment({
         stageId: `design-fee-${projectId}`, amountPaid: 1500, status: 'declined', verifiedBy: undefined, rejectedBy: cashierId,
@@ -177,6 +178,36 @@ describe.runIf(Boolean(MONGO_URI))('Revenue Report on a real database', () => {
     const november = await getRevenueReport({ dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' });
     // The Nov 30 revision fee and the ocular fee paid on its appointment on Nov 20.
     expect(november.totals).toMatchObject({ revenue: 1600, count: 2 });
+  });
+
+  // 2026-12-05 spec, today fixed at Sat Dec 5, 2026 in Manila.
+  const TODAY = '2026-12-05';
+
+  it('Month to date (Dec 1-5): Daily by day with Dec 5 To Date, Monthly one December group, same Grand Total; Dec 6 never shows', async () => {
+    const daily = await getRevenueReport({ dateFrom: '2026-12-01', dateTo: TODAY, groupBy: 'day' }, TODAY);
+    expect(daily.groups.map((group) => [group.key, group.toDate, group.totals.revenue])).toEqual([
+      ['2026-12-01', false, 7000], ['2026-12-02', false, 2700], ['2026-12-03', false, 800],
+      ['2026-12-04', false, 500], ['2026-12-05', true, 300],
+    ]);
+    const monthly = await getRevenueReport({ dateFrom: '2026-12-01', dateTo: TODAY, groupBy: 'month' }, TODAY);
+    expect(monthly.groups.map((group) => [group.label, group.dateFrom, group.dateTo, group.toDate, group.totals.count])).toEqual([
+      ['December 2026', '2026-12-01', '2026-12-05', true, 7],
+    ]);
+    // Pending, declined, garbage-size and the 12:00 AM Dec 6 payment never count; the booking paid by a Payment counts once.
+    expect([daily.totals.revenue, monthly.totals.revenue]).toEqual([11_300, 11_300]);
+  });
+
+  it('Nov 1-30 on Dec 5 is the full November (11:59:59 PM Nov 30 in, 12:00 AM Dec 1 out), as a PDF too', async () => {
+    const november = await getRevenueReport({ dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' }, TODAY);
+    expect(november.groups.map((group) => [group.label, group.toDate, group.totals.revenue])).toEqual([['November 2026', false, 1600]]);
+    expect(november.groups[0]!.rows.map((row) => row.receivedAt)).toEqual(['2026-11-20T02:00:00.000Z', '2026-11-30T15:59:59.999Z']);
+    const pdf = await generateRevenueReportPdf({ report: november, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z') });
+    expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+  }, 30_000);
+
+  it('a range without verified payments is P0 with no periods (the empty message shows)', async () => {
+    const october = await getRevenueReport({ dateFrom: '2026-10-01', dateTo: '2026-10-31', groupBy: 'day' }, TODAY);
+    expect(october).toMatchObject({ groups: [], totals: { revenue: 0, count: 0 } });
   });
 
   it('prints the report as a PDF', async () => {

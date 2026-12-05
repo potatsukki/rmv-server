@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { revenueReportQuerySchema } from './reports.validation.js';
 
 const issues = (input: Record<string, unknown>) => {
@@ -32,8 +32,21 @@ describe('Revenue Report query', () => {
   });
 
   it('allows a range of up to ten years', () => {
-    expect(issues({ dateFrom: '2017-01-01', dateTo: '2026-12-31', groupBy: 'year' })).toEqual([]);
+    expect(issues({ dateFrom: '2016-12-07', dateTo: '2026-12-04', groupBy: 'year' })).toEqual([]);
     expect(issues({ dateFrom: '2016-01-01', dateTo: '2026-12-04', groupBy: 'year' }))
       .toEqual([{ path: 'dateTo', message: 'Choose a date range of 10 years or less' }]);
+  });
+
+  it('turns away a To date after today in Manila (screen and PDF use this one schema)', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T15:30:00Z')); // 11:30 PM Dec 5 in Manila
+    try {
+      expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-05' })).toEqual([]);
+      expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-06' })).toEqual([{ path: 'dateTo', message: 'Dates cannot be in the future' }]);
+      vi.setSystemTime(new Date('2026-12-05T16:30:00Z')); // 12:30 AM Dec 6 in Manila
+      expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-06' })).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

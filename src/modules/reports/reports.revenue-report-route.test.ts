@@ -96,6 +96,12 @@ describe('GET /reports/revenue-report and /reports/revenue-report/pdf', () => {
     expect(res.send).toHaveBeenCalledWith(Buffer.from('%PDF-1.3 test'));
   });
 
+  it.each(PATHS)('%s turns away a To date after today (Manila)', (path) => {
+    const next = vi.fn();
+    route(path).stack[2]!.handle({ query: { dateFrom: '2026-12-01', dateTo: '2999-01-01', groupBy: 'day' } }, {}, next);
+    expect(next.mock.calls[0]?.[0]).toMatchObject({ statusCode: 400 });
+  });
+
   it('passes a failed report on to the error handler', async () => {
     mocks.getRevenueReport.mockRejectedValue(new Error('database down'));
     const { res, next } = await runHandler('/revenue-report/pdf', { query: { dateFrom: '2026-12-01', dateTo: '2026-12-04' }, userRoles: [] });

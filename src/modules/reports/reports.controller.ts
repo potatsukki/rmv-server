@@ -35,7 +35,7 @@ export const downloadRevenueReportPdf = asyncHandler(async (req: Request, res: R
   ]);
   const pdf = await generateRevenueReportPdf({ report, generatedBy, generatedAt: new Date() });
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${revenueReportFileName(query)}"`);
+  res.setHeader('Content-Disposition', `attachment; filename="${revenueReportFileName(report)}"`);
   res.setHeader('Cache-Control', 'no-store');
   res.send(pdf);
 });
