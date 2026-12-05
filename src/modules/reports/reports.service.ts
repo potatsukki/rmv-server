@@ -15,7 +15,8 @@ import { getProjectPaymentDue } from '../payments/payment-due.js';
 import { buildAppointmentStatusGroupFilter } from '../appointments/appointment-status-groups.js';
 import { countPendingReportGroupsForSalesStaff } from '../visit-reports/visit-reports.service.js';
 import { countCashToReceive, countUnresolvedDiscrepancies } from '../cash/cash-scope.js';
-import { MAX_REPORTABLE_PAYMENT_AMOUNT } from './revenue-report.js';
+import { MAX_REPORTABLE_PAYMENT_AMOUNT, manilaDay } from './revenue-report.js';
+import { loadRevenueRows } from './revenue-report.service.js';
 import { getPaymentActivationConfig } from '../config/config.service.js';
 
 type LifecycleEscalationProfile = {
@@ -905,6 +906,7 @@ const EMPTY_DASHBOARD_SUMMARY = {
   pendingPayments: 0,
   unpaidProjects: 0,
   revenueThisMonth: 0,
+  paymentsThisMonth: 0,
   totalRevenue: 0,
   pendingAppointments: 0,
   totalAppointmentsToday: 0,
@@ -955,7 +957,6 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       return userId ? await getFabricatorDashboardSummary(userId, startOfToday) : { ...EMPTY_DASHBOARD_SUMMARY };
     }
 
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
     // Determine if the caller is a pure customer (no staff/admin roles)
     const isCustomerOnly = userRoles?.includes(Role.CUSTOMER)
@@ -1009,10 +1010,9 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
         : Payment.countDocuments({ status: PaymentStageStatus.PROOF_SUBMITTED }).exec(),
       // Count projects with an unsettled balance, independently of submitted payment records.
       countUnpaidProjects(customerCounts ? customerCounts.projectIds : null),
-      Payment.aggregate([
-        { $match: { status: PaymentStageStatus.VERIFIED, verifiedAt: { $gte: monthStart }, amountPaid: { $lte: MAX_REPORTABLE_PAYMENT_AMOUNT } } },
-        { $group: { _id: null, total: { $sum: '$amountPaid' } } },
-      ]).exec(),
+      // Same rows as the Revenue Report (2026-12-05): this month in Manila, 1st -> today, verified
+      // Payments plus ocular fees paid only on the appointment. Company revenue is never a customer's.
+      isCustomerOnly ? Promise.resolve([]) : loadRevenueRows(`${manilaDay(now).slice(0, 8)}01`, manilaDay(now)),
       customerCounts ? Promise.resolve(customerCounts.pendingAppointments) : Appointment.countDocuments({
         ...appointmentBaseFilter,
         status: { $in: [AppointmentStatus.REQUESTED, AppointmentStatus.RESCHEDULE_REQUESTED] },
@@ -1055,7 +1055,9 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       }).exec(),
     ]);
 
-    const revenueThisMonth = revenueResult?.[0]?.total ?? 0;
+    // Added in cents, like the Revenue Report, so 0.1 + 0.2 stays 0.30.
+    const revenueThisMonth = revenueResult.reduce((cents, row) => cents + Math.round(row.amount * 100), 0) / 100;
+    const paymentsThisMonth = revenueResult.length;
 
     // Conversion rate: completed / total (avoid div by zero)
     const conversionRate = totalProjects > 0 ? completedProjects / totalProjects : 0;
@@ -1088,6 +1090,7 @@ export async function getDashboardSummary(userId?: string, userRoles?: string[])
       pendingPayments,
       unpaidProjects,
       revenueThisMonth,
+      paymentsThisMonth,
       totalRevenue: revenueThisMonth,
       pendingAppointments,
       totalAppointmentsToday,

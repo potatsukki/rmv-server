@@ -50,7 +50,7 @@ const report = { dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'week', 
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getRevenueReport.mockResolvedValue(report);
-  mocks.describeReportAuthor.mockResolvedValue('Sean Patrick Reyes (Cashier)');
+  mocks.describeReportAuthor.mockResolvedValue({ name: 'Sean Patrick Reyes', role: 'Cashier' });
   mocks.generateRevenueReportPdf.mockResolvedValue(Buffer.from('%PDF-1.3 test'));
 });
 
@@ -86,7 +86,7 @@ describe('GET /reports/revenue-report and /reports/revenue-report/pdf', () => {
     expect(mocks.getRevenueReport).toHaveBeenCalledWith({ dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'week' });
     expect(mocks.describeReportAuthor).toHaveBeenCalledWith('u1', [Role.CASHIER]);
     expect(mocks.generateRevenueReportPdf).toHaveBeenCalledWith({
-      report, generatedBy: 'Sean Patrick Reyes (Cashier)', generatedAt: expect.any(Date),
+      report, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: expect.any(Date),
     });
     expect(res.headers).toEqual({
       'Content-Type': 'application/pdf',

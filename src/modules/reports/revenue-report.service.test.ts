@@ -168,15 +168,15 @@ describe('getRevenueReport', () => {
 });
 
 describe('describeReportAuthor', () => {
-  it('names the staff member and their role for the PDF footer', async () => {
-    await expect(describeReportAuthor('u1', ['cashier'])).resolves.toBe('Sean Patrick Reyes (Cashier)');
-    await expect(describeReportAuthor('u1', ['cashier', 'admin'])).resolves.toBe('Sean Patrick Reyes (Admin)');
+  it('names the staff member and their role for the PDF signature', async () => {
+    await expect(describeReportAuthor('u1', ['cashier'])).resolves.toEqual({ name: 'Sean Patrick Reyes', role: 'Cashier' });
+    await expect(describeReportAuthor('u1', ['cashier', 'admin'])).resolves.toEqual({ name: 'Sean Patrick Reyes', role: 'Admin' });
     expect(models.userFindById).toHaveBeenCalledWith('u1');
   });
 
   it('falls back to "RMV staff" when the account is not found', async () => {
     models.userFindById.mockImplementation(() => query(null));
-    await expect(describeReportAuthor('u1', ['admin'])).resolves.toBe('RMV staff (Admin)');
-    await expect(describeReportAuthor(undefined, [])).resolves.toBe('RMV staff');
+    await expect(describeReportAuthor('u1', ['admin'])).resolves.toEqual({ name: 'RMV staff', role: 'Admin' });
+    await expect(describeReportAuthor(undefined, [])).resolves.toEqual({ name: 'RMV staff', role: '' });
   });
 });
