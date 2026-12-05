@@ -119,8 +119,11 @@ export async function loadRevenueRows(dateFrom: string, dateTo: string): Promise
   return [...payments, ...oculars];
 }
 
-export async function getRevenueReport(query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy }): Promise<RevenueReport> {
-  return buildRevenueReport(await loadRevenueRows(query.dateFrom, query.dateTo), query);
+export async function getRevenueReport(
+  query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy },
+  today = manilaDay(new Date()),
+): Promise<RevenueReport> {
+  return buildRevenueReport(await loadRevenueRows(query.dateFrom, query.dateTo), query, undefined, { today });
 }
 
 export interface RevenueReportAuthor {

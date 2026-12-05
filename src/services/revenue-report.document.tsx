@@ -2,7 +2,7 @@ import React from 'react';
 import { Document, Image, Page, StyleSheet, Text, View, type Styles } from '@react-pdf/renderer';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
-  GROUP_BY_LABELS, formatMethod, formatReportDay,
+  GROUP_BY_LABELS, formatMethod, formatReportDay, isMonthToDate,
   type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
 } from '../modules/reports/revenue-report.js';
 import type { TransactionType } from '../modules/payments/transactions.service.js';
@@ -77,6 +77,7 @@ const s = StyleSheet.create({
   grandRow: { flexDirection: 'row', borderTopWidth: 1.6, borderTopColor: '#111', paddingVertical: 4, marginTop: 12, backgroundColor: '#efefef' },
   empty: { fontSize: 9, color: '#555', textAlign: 'center', paddingVertical: 14 },
   note: { fontSize: 7.5, color: '#555', marginTop: 6 },
+  noPayments: { fontSize: 8, color: '#666', paddingHorizontal: 4, paddingVertical: 2 },
   signature: { marginTop: 30, marginLeft: 7, width: 172 },
   preparedBy: { fontFamily: 'Helvetica-Bold', fontSize: 9.5 },
   signerName: {
@@ -146,7 +147,9 @@ function TotalsRow({ label, totals, style }: { label: string; totals: RevenueTot
 function GroupSection({ group, startPages, trailing }: { group: RevenueGroup; startPages: Map<string, number>; trailing?: React.ReactNode }) {
   const [first, ...rest] = group.rows;
   const last = rest.at(-1);
-  const totals = <TotalsRow label={`${group.label} Totals (${plural(group.totals.count)})`} totals={group.totals} style={s.totalsRow} />;
+  // The current day/week/month/year is still running (2026-12-05).
+  const label = group.toDate ? `${group.label} (To Date)` : group.label;
+  const totals = <TotalsRow label={`${label} Totals (${plural(group.totals.count)})`} totals={group.totals} style={s.totalsRow} />;
   return (
     <View>
       <View wrap={false}>
@@ -155,10 +158,11 @@ function GroupSection({ group, startPages, trailing }: { group: RevenueGroup; st
           // Called again for each page while the PDF is paged; the last call is the page the group starts on.
           render={({ pageNumber }) => {
             startPages.set(group.key, pageNumber);
-            return group.label;
+            return label;
           }}
         />
-        <ColumnHeader />
+        {/* A period without payments (listed with P0) has no rows, so no column header either. */}
+        {first ? <ColumnHeader /> : <Text style={s.noPayments}>No verified payments.</Text>}
         {first ? <Row row={first} /> : null}
         {last ? null : totals}
         {last ? null : trailing}
@@ -168,7 +172,7 @@ function GroupSection({ group, startPages, trailing }: { group: RevenueGroup; st
         fixed
         render={({ pageNumber }) => (pageNumber > (startPages.get(group.key) ?? pageNumber) ? (
           <View>
-            <Text style={s.groupTitle}>{group.label} (continued)</Text>
+            <Text style={s.groupTitle}>{label} (continued)</Text>
             <ColumnHeader />
           </View>
         ) : null)}
@@ -192,12 +196,13 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
   const generatedAt = formatInTimeZone(data.generatedAt, TZ, 'MMM d, yyyy, h:mm a');
   // Page each group starts on, filled in while the PDF is paged (see GroupSection).
   const startPages = new Map<string, number>();
+  const newestFirst = [...report.groups].reverse();
   const reportEnd = (
     <View wrap={false}>
       <TotalsRow label={`Grand Total (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />
       {report.rowLimitReached ? (
         <Text style={s.note}>
-          Showing the first {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
+          Showing the latest {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
         </Text>
       ) : null}
       <View style={s.signature}>
@@ -220,8 +225,10 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
         <View style={s.header}>
           <View>
             <Text style={s.title}>Revenue Report</Text>
-            <Text style={s.meta}>Date range: {range}</Text>
+            <Text style={s.meta}>Date range: {range}{isMonthToDate(report, report.today) ? '  (Month to date)' : ''}</Text>
             <Text style={s.meta}>Group By: {groupBy}</Text>
+            {/* When the PDF was made, apart from the dates it covers (a Nov 1-30 report saved on Dec 5). */}
+            <Text style={s.metaMuted}>Generated: {generatedAt}</Text>
             <Text style={s.metaMuted}>Amounts in PHP  |  Verified payments only, by the date received</Text>
           </View>
           <View style={s.brand}>
@@ -237,12 +244,13 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
           </>
         ) : null}
 
-        {report.groups.map((group, index) => (
+        {/* Newest period first (2026-12-05); the report keeps them oldest first for the graph. */}
+        {newestFirst.map((group, index) => (
           <GroupSection
             key={group.key}
             group={group}
             startPages={startPages}
-            trailing={index === report.groups.length - 1 ? reportEnd : undefined}
+            trailing={index === newestFirst.length - 1 ? reportEnd : undefined}
           />
         ))}
 
