@@ -1915,6 +1915,32 @@ describe('listFabricationStaffWorkload', () => {
     ]);
   });
 
+  it('gives each project its own % (the picker row shows the % of the project number on it)', async () => {
+    mocks.userFind.mockReturnValue(leanChain([{ _id: 'andrew', firstName: 'Andrew', lastName: 'Medina' }]));
+    const shop = { status: ProjectStatus.FABRICATION, deliveryType: DeliveryType.SHOP_FABRICATED, deliveryCrewIds: [] };
+    mocks.projectFind.mockImplementation(projectsByStatus([
+      { _id: 'p-old', projectNumber: 'PRJ-1', ...shop, fabricationLeadId: 'x', fabricationAssistantIds: ['andrew'] },
+      { _id: 'p-now', projectNumber: 'PRJ-2', ...shop, fabricationLeadId: 'andrew', fabricationAssistantIds: [] },
+    ]));
+    mocks.projectItemFind.mockReturnValue({ select: vi.fn().mockReturnValue({ lean: vi.fn().mockResolvedValue([
+      { _id: 'i-sink', projectId: 'p-old', title: 'Sink' },
+      { _id: 'i-rail', projectId: 'p-now', title: 'Railings' },
+      { _id: 'i-gate', projectId: 'p-now', title: 'Gate' },
+    ]) }) });
+    fabUpdateAggregate.mockResolvedValue([
+      { _id: { projectId: 'p-old', projectItemId: 'i-sink' }, status: 'quality_check' },
+      // Gate has no update yet (queued = 0%).
+      { _id: { projectId: 'p-now', projectItemId: 'i-rail' }, status: 'ready_for_delivery' },
+    ]);
+
+    const [andrew] = await listFabricationStaffWorkload();
+
+    const percentOf = (id: string) => andrew!.activeProjects.find((project) => project._id === id)!.averagePercent;
+    expect(percentOf('p-old')).toBe(75); // single item at Quality Check
+    expect(percentOf('p-now')).toBe(45); // Ready for Delivery 90 + queued 0
+    expect(andrew).toMatchObject({ teamStatus: 'busy', currentProjectId: 'p-now', progressPercent: 45 });
+  });
+
   it('returns an empty list when there is no fabrication staff', async () => {
     mocks.userFind.mockReturnValue(leanChain([]));
     expect(await listFabricationStaffWorkload()).toEqual([]);

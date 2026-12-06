@@ -187,7 +187,7 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
       const juan = await fabricator('juan');
       const pedro = await fabricator('pedro');
       await fabricator('away', { availabilityStatus: 'on_leave' });
-      // Pedro's date is nearer, but Juan's project is further along (Finishing 63% vs Welding 38%).
+      // Pedro's date is nearer, but Juan's project is further along (Finishing 65% vs Welding 35%, fixed milestones).
       await inFabrication('PRJ-2026-01001', pedro, FabricationStatus.WELDING, [], { estimatedCompletionDate: new Date('2026-12-10T17:00:00+08:00') });
       const juansCurrent = await inFabrication('PRJ-2026-01002', juan, FabricationStatus.FINISHING, [], { estimatedCompletionDate: new Date('2026-12-18T17:00:00+08:00') });
       const p1 = await notStarted('PRJ-2026-01003', { paidAt: new Date('2026-12-01T02:00:00Z') });
@@ -199,12 +199,12 @@ describe.runIf(Boolean(uri))('reserved fabricators and the fabrication queue (re
       expect([await leadOf(p2.id), await statusOf(p2.id)]).toEqual([pedro, ProjectStatus.PAYMENT_PENDING]);
       expect(await leadOf(p3.id)).toBeNull(); // each already has a paid next project
       const juanNotice = noticeTo(juan, 'Auto-assigned as Lead')[0];
-      expect(String(juanNotice?.[3])).toContain('PRJ-2026-01002 is the furthest along (63% complete)');
+      expect(String(juanNotice?.[3])).toContain('PRJ-2026-01002 is the furthest along (65% complete)');
       expect(String(juanNotice?.[3])).toContain('when PRJ-2026-01002 reaches Quality Check');
       expect(groupNoticeTo(engineerId, 'Fabrication Team Assigned Automatically')).toHaveLength(2);
       expect(teamUpdatePushed(p1.id)).toBe(true);
       expect(await getFabricationQueueStatus(p1.id)).toMatchObject({
-        kind: 'reserved', paid: true, lead: { staffId: juan }, blocking: { projectNumber: 'PRJ-2026-01002', progressPercent: 63 },
+        kind: 'reserved', paid: true, lead: { staffId: juan }, blocking: { projectNumber: 'PRJ-2026-01002', progressPercent: 65 },
       });
       await expectNoOverlap('reserved by progress');
 

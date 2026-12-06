@@ -143,11 +143,6 @@ export function periodStart(day: string, groupBy: RevenueGroupBy): string {
   return day;
 }
 
-/** "Month to date": the 1st of today's month through today (Manila), the range the report opens with. */
-export function isMonthToDate(range: { dateFrom: string; dateTo: string }, today: string): boolean {
-  return range.dateTo === today && range.dateFrom === `${today.slice(0, 7)}-01`;
-}
-
 /** The first day of every day/week/month/year in the range, oldest first (stops after `limit`). */
 export function revenuePeriodStarts(dateFrom: string, dateTo: string, groupBy: RevenueGroupBy, limit = Infinity): string[] {
   const starts: string[] = [];

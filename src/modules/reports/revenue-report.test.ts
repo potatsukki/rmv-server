@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { TRANSACTION_TYPES } from '../payments/transactions.service.js';
 import {
   addDays, buildRevenueReport, daysBetween, formatDaySpan, formatMethod, formatReportDay, isCalendarDay,
-  manilaDay, manilaRangeBounds, revenueBucket, revenuePeriodStarts, revenueReportFileName, isMonthToDate, weekStart, type RevenueRow,
+  manilaDay, manilaRangeBounds, revenueBucket, revenuePeriodStarts, revenueReportFileName, weekStart, type RevenueRow,
 } from './revenue-report.js';
 
 // Revenue Report (2026-12-04). Calendar used below: 2026-12-01 is a Tuesday, so the week of
@@ -221,7 +221,7 @@ describe('buildRevenueReport', () => {
   });
 });
 
-describe('Month to date and month ends (2026-12-05 spec, today fixed at Sat Dec 5, 2026 in Manila)', () => {
+describe('month ends (2026-12-05 spec, today fixed at Sat Dec 5, 2026 in Manila)', () => {
   const row = (id: string, receivedAt: string, amount: number): RevenueRow => ({
     id, source: 'payment', receivedAt, day: manilaDay(receivedAt), customerName: 'Ivy Cruz', type: 'project_payment',
     description: 'Progress Payment', method: 'cash', amount,
@@ -231,13 +231,6 @@ describe('Month to date and month ends (2026-12-05 spec, today fixed at Sat Dec 
   const afterMidnight = row('dec1', '2026-11-30T16:00:00.000Z', 7000);
   const dec4 = row('dec4', '2026-12-04T02:00:00.000Z', 1000);
   const today = '2026-12-05';
-
-  it('names Dec 1-5 on Dec 5 "Month to date"; other ranges are not', () => {
-    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: today }, today)).toBe(true);
-    expect(isMonthToDate({ dateFrom: '2026-11-01', dateTo: '2026-11-30' }, today)).toBe(false);
-    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: '2026-12-04' }, today)).toBe(false);
-    expect(isMonthToDate({ dateFrom: '2026-12-01', dateTo: '2026-12-31' }, '2027-01-01')).toBe(false);
-  });
 
   it('puts a payment just before Manila midnight in November and one just after in December', () => {
     expect([beforeMidnight.day, afterMidnight.day]).toEqual(['2026-11-30', '2026-12-01']);

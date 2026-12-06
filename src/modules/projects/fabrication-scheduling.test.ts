@@ -189,6 +189,46 @@ describe('near completion (Quality Check or later)', () => {
     expect(overallFabricationPercent([])).toBe(0);
   });
 
+  it('gives the picker % of each acceptance example (2026-12-06); every queued item counts as its own 0%', async () => {
+    // One project has ONE lifecycle (Project.deliveryType; items have none), so a "Delivery item +
+    // Installation item" row is checked as the same pair on each lifecycle.
+    const percent = async (deliveryType: string, stages: Array<string | null>, projectLevel?: string) => {
+      mocks.itemFind.mockReturnValue(stages.map((_, index) => ({ _id: `item-${index}`, projectId: 'p-1', title: `Item ${index}` })));
+      mocks.updateAggregate.mockReturnValue([
+        ...(projectLevel ? [latest('p-1', projectLevel)] : []),
+        ...stages.flatMap((stage, index) => (stage ? [latest('p-1', stage, `item-${index}`)] : [])),
+      ]);
+      return (await fabricationTrackProgress([{ _id: 'p-1', status: ProjectStatus.FABRICATION, deliveryType }])).get('p-1')!;
+    };
+    const { QUALITY_CHECK: QC, READY_FOR_DELIVERY: RFD, INSTALLATION, DONE, WELDING } = FabricationStatus;
+
+    // Single item: its milestone.
+    expect((await percent(SHOP, [QC])).averagePercent).toBe(75);
+    expect((await percent(ON_SITE, [QC])).averagePercent).toBe(75);
+    // Two items: rounded average; queued (no update) = 0%.
+    expect((await percent(SHOP, [QC, QC])).averagePercent).toBe(75);
+    expect((await percent(ON_SITE, [QC, QC])).averagePercent).toBe(75);
+    expect((await percent(SHOP, [RFD, QC])).averagePercent).toBe(83);
+    expect((await percent(ON_SITE, [INSTALLATION, QC])).averagePercent).toBe(83);
+    expect((await percent(SHOP, [RFD, null])).averagePercent).toBe(45);
+    expect((await percent(SHOP, [QC, null])).averagePercent).toBe(38);
+    expect((await percent(ON_SITE, [QC, null])).averagePercent).toBe(38);
+    // Each queued item counts (no project-level update to share): (90 + 0 + 0) / 3, (75 + 0 + 0) / 3.
+    const twoQueued = await percent(SHOP, [RFD, null, null]);
+    expect(twoQueued.averagePercent).toBe(30);
+    expect(twoQueued.tracks.map((track) => track.shared)).toEqual([false, false, false]);
+    expect((await percent(SHOP, [QC, null, null])).averagePercent).toBe(25);
+    expect((await percent(SHOP, [null, null])).averagePercent).toBe(0);
+    // A real project-level update read by two items still counts once: (90 + 35) / 2.
+    const sharedOnce = await percent(SHOP, [RFD, null, null], WELDING);
+    expect(sharedOnce.tracks.map((track) => track.shared)).toEqual([false, true, true]);
+    expect(sharedOnce.averagePercent).toBe(63);
+    // 100 only when every item is Done; eligibility (every item at QC+) unchanged.
+    expect((await percent(SHOP, [DONE, null]))).toMatchObject({ averagePercent: 50, nearCompletion: false });
+    expect((await percent(SHOP, [DONE, DONE])).averagePercent).toBe(100);
+    expect((await percent(SHOP, [RFD, QC])).nearCompletion).toBe(true);
+  });
+
   it('is not near completion while an item has no update yet', async () => {
     mocks.itemFind.mockReturnValue([{ _id: 'item-a', projectId: 'p-1' }, { _id: 'item-b', projectId: 'p-1' }]);
     mocks.updateAggregate.mockReturnValue([latest('p-1', FabricationStatus.DONE, 'item-a')]);

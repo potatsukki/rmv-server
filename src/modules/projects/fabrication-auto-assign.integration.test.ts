@@ -125,8 +125,8 @@ describe.runIf(Boolean(uri))('fabrication auto-assign on a real database', () =>
     expect((await Project.findById(p2))?.status).toBe(ProjectStatus.PAYMENT_PENDING);
     const audit = await AuditLog.findOne({ action: AuditAction.FABRICATION_ASSIGNED, targetId: p2 }).lean();
     expect(audit?.actorId).toBeUndefined();
-    // Lifecycle only (2026-12-04): Finishing is stage 5 of 8 = 63%.
-    expect(audit?.details).toMatchObject({ automatic: true, reason: 'furthest_along', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'finishing', fromProgressPercent: 63 });
+    // Lifecycle only (2026-12-04); fixed milestones (2026-12-05): Finishing = 65%.
+    expect(audit?.details).toMatchObject({ automatic: true, reason: 'furthest_along', fromProjectNumber: 'PRJ-2026-00001', fromStage: 'finishing', fromProgressPercent: 65 });
     expect(audit?.details).toMatchObject({ fabricationUpdatesUnlocked: false, waitingForProjectNumber: 'PRJ-2026-00001' });
     await expect(autoAssignWaitingFabricationProjects('test')).resolves.toBe(0);
 
