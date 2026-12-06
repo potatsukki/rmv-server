@@ -2,7 +2,7 @@ import React from 'react';
 import { Document, Image, Page, StyleSheet, Text, View, type Styles } from '@react-pdf/renderer';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
-  GROUP_BY_LABELS, formatMethod, formatReportDay, isMonthToDate,
+  GROUP_BY_LABELS, formatMethod, formatReportDay,
   type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
 } from '../modules/reports/revenue-report.js';
 import type { TransactionType } from '../modules/payments/transactions.service.js';
@@ -225,7 +225,8 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
         <View style={s.header}>
           <View>
             <Text style={s.title}>Revenue Report</Text>
-            <Text style={s.meta}>Date range: {range}{isMonthToDate(report, report.today) ? '  (Month to date)' : ''}</Text>
+            {/* Dates only, no range label such as "Month to date" (2026-12-06). */}
+            <Text style={s.meta}>Date range: {range}</Text>
             <Text style={s.meta}>Group By: {groupBy}</Text>
             {/* When the PDF was made, apart from the dates it covers (a Nov 1-30 report saved on Dec 5). */}
             <Text style={s.metaMuted}>Generated: {generatedAt}</Text>

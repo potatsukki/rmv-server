@@ -45,7 +45,7 @@ export interface FabricationTrack {
   stageCount: number;
   /** Fixed percent of the stage (QC = 75 on both lifecycles). */
   progressPercent: number;
-  /** An item without an update of its own: it reads the project-level update (counted once). */
+  /** An item without an update of its own that reads the project-level update (counted once). False when there is none. */
   shared: boolean;
 }
 
@@ -122,7 +122,8 @@ export async function fabricationTrackProgress(
     const statuses = items.length
       ? items.map((item) => {
         const own = latestByTrack.get(trackKey(projectId, item.id));
-        return { item, status: own ?? projectLevel, shared: own === undefined };
+        // Shared only when it really reads a project-level update; a queued item (no update at all) counts as its own 0%.
+        return { item, status: own ?? projectLevel, shared: own === undefined && projectLevel !== undefined };
       })
       : [{ item: null, status: projectLevel, shared: false }];
     const tracks: FabricationTrack[] = statuses.map(({ item, status, shared }) => ({

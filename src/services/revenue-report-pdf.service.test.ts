@@ -92,7 +92,8 @@ describe('Revenue Report PDF', () => {
   }, 30_000);
 
   // 2026-12-05: the dates covered and the time the PDF was made are two lines (a Nov 30 payment stays in November).
-  it('shows the coverage apart from the generation time, and "Month to date" only for the 1st of this month to today', async () => {
+  // 2026-12-06: the header gives the dates only, with no range label ("Month to date", "Last 7 days").
+  it('shows the coverage apart from the generation time, dates only with no range label', async () => {
     const author = { generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z'), logoSrc: null };
     const nov30 = rows(1).map((row) => ({ ...row, receivedAt: '2026-11-30T15:59:59.000Z', day: '2026-11-30' }));
     const november = buildRevenueReport(nov30, { dateFrom: '2026-11-01', dateTo: '2026-11-30', groupBy: 'month' }, undefined, { today: '2026-12-05' });
@@ -103,7 +104,12 @@ describe('Revenue Report PDF', () => {
 
     const monthToDate = buildRevenueReport(rows(4), { dateFrom: '2026-12-01', dateTo: '2026-12-05', groupBy: 'day' }, undefined, { today: '2026-12-05' });
     const mtdPage = pageTexts(await generateRevenueReportPdf({ report: monthToDate, ...author })).join('');
-    expect(mtdPage).toContain('Date range: 12/01/2026 - 12/05/2026  (Month to date)Group By: DayGenerated: Dec 5, 2026, 3:00 PM');
+    expect(mtdPage).toContain('Date range: 12/01/2026 - 12/05/2026Group By: DayGenerated: Dec 5, 2026, 3:00 PM');
+    // The Daily default on Dec 5 (the last 7 days) has no label either.
+    const lastSevenDays = buildRevenueReport(rows(4), { dateFrom: '2026-11-29', dateTo: '2026-12-05', groupBy: 'day' }, undefined, { today: '2026-12-05' });
+    const dailyPage = pageTexts(await generateRevenueReportPdf({ report: lastSevenDays, ...author })).join('');
+    expect(dailyPage).toContain('Date range: 11/29/2026 - 12/05/2026Group By: DayGenerated: Dec 5, 2026, 3:00 PM');
+    for (const label of ['Month to date', 'Last 7 days']) expect(mtdPage + dailyPage).not.toContain(label);
   }, 30_000);
 
   it('continues on more pages for a long report', async () => {
