@@ -17,7 +17,7 @@ import type { ICashCollection } from '../../models/CashCollection.js';
  * On-site cash: during the ocular visit the sales staff takes the customer's cash for the ocular fee
  * (outside NCR) or the design fee. The fee is paid at once (the report / blueprint can continue) and
  * the customer gets an acknowledgement with a Collection No. The sales staff never issues the
- * official receipt: the cashier does, on receiving the cash in Cash Flow (cash.service receiveCash).
+ * official receipt: the cashier does, on receiving the cash in Payments → Cash Collections (cash.service receiveCash).
  */
 export const ONSITE_CASH_SOURCE = 'sales_staff_onsite_cash';
 
@@ -49,7 +49,7 @@ function acknowledgementMessage(collector: string, amount: number, fee: string, 
 
 /**
  * Realtime (2026-11-29): a cash turnover was collected, received or resolved. Cashiers, admins and the
- * collecting sales staff reload Cash Flow and the dashboard's Cash to Receive / Pending Turnover count.
+ * collecting sales staff reload Cash Collections and the dashboard's Cash to Receive / Pending Turnover count.
  */
 export function emitCashCollectionsChanged(salesStaffId: unknown) {
   emitRoleEvent(Role.CASHIER, 'cash:updated', {});
@@ -197,7 +197,7 @@ export async function collectOcularFeeOnSite(
     Role.CASHIER,
     NotificationCategory.PAYMENT,
     'Cash to Receive',
-    `${collector} collected the ${formatCurrency(amount)} ocular fee for ${reference} in cash (${collectionNumber}). Receive it in Cash Flow to issue the official receipt.`,
+    `${collector} collected the ${formatCurrency(amount)} ocular fee for ${reference} in cash (${collectionNumber}). Receive it in Payments → Cash Collections to issue the official receipt.`,
     '/cash',
     salesStaffId,
   );
@@ -307,7 +307,7 @@ export async function collectDesignFeeOnSite(
     Role.CASHIER,
     NotificationCategory.PAYMENT,
     'Cash to Receive',
-    `${collector} collected the ${formatCurrency(amount)} shop drawing fee for "${project.title}" in cash (${collectionNumber}). Receive it in Cash Flow to issue the official receipt.`,
+    `${collector} collected the ${formatCurrency(amount)} shop drawing fee for "${project.title}" in cash (${collectionNumber}). Receive it in Payments → Cash Collections to issue the official receipt.`,
     '/cash',
     salesStaffId,
   );
