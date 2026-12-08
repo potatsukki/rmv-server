@@ -2,7 +2,7 @@ import React from 'react';
 import { Document, Image, Page, StyleSheet, Text, View, type Styles } from '@react-pdf/renderer';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
-  GROUP_BY_LABELS, formatMethod, formatReportDay,
+  GROUP_BY_LABELS, REVENUE_WEEK_LABEL, formatMethod, formatReportDay, formatReportRange, revenueCutoffTime, revenueTotalLabel,
   type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
 } from '../modules/reports/revenue-report.js';
 import type { TransactionType } from '../modules/payments/transactions.service.js';
@@ -191,15 +191,19 @@ function GroupSection({ group, startPages, trailing }: { group: RevenueGroup; st
 
 export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) {
   const { report } = data;
-  const range = `${formatReportDay(report.dateFrom)} - ${formatReportDay(report.dateTo)}`;
+  // One day = "12/08/2026, 12:00 AM - 11:59 PM"; Weekly adds "Sun to Sat" (2026-12-08).
+  const range = `${formatReportRange(report.dateFrom, report.dateTo)}${report.interval === 'week' ? `  |  ${REVENUE_WEEK_LABEL}` : ''}`;
   const groupBy = GROUP_BY_LABELS[report.groupBy];
+  const totalLabel = revenueTotalLabel(report.interval, report.dateTo);
+  const cutoffTime = revenueCutoffTime(report);
+  const through = cutoffTime ? `Revenue through ${cutoffTime} (PHT)` : null;
   const generatedAt = formatInTimeZone(data.generatedAt, TZ, 'MMM d, yyyy, h:mm a');
   // Page each group starts on, filled in while the PDF is paged (see GroupSection).
   const startPages = new Map<string, number>();
   const newestFirst = [...report.groups].reverse();
   const reportEnd = (
     <View wrap={false}>
-      <TotalsRow label={`Grand Total (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />
+      <TotalsRow label={`Grand Total - ${totalLabel} (${plural(report.totals.count)})`} totals={report.totals} style={s.grandRow} />
       {report.rowLimitReached ? (
         <Text style={s.note}>
           Showing the latest {report.rowCount.toLocaleString('en-PH')} of {report.totals.count.toLocaleString('en-PH')} payments. The totals include every payment.
@@ -225,9 +229,10 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
         <View style={s.header}>
           <View>
             <Text style={s.title}>Revenue Report</Text>
-            {/* Dates only, no range label such as "Month to date" (2026-12-06). */}
             <Text style={s.meta}>Date range: {range}</Text>
             <Text style={s.meta}>Group By: {groupBy}</Text>
+            {/* A report that ends today counts payments up to the moment it was made (2026-12-08). */}
+            {through ? <Text style={s.meta}>{through}</Text> : null}
             {/* When the PDF was made, apart from the dates it covers (a Nov 1-30 report saved on Dec 5). */}
             <Text style={s.metaMuted}>Generated: {generatedAt}</Text>
             <Text style={s.metaMuted}>Amounts in PHP  |  Verified payments only, by the date received</Text>
@@ -240,7 +245,7 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
 
         {report.groups.length === 0 ? (
           <>
-            <Text style={s.empty}>No verified payments in this date range.</Text>
+            <Text style={s.empty}>No revenue for this date range.</Text>
             {reportEnd}
           </>
         ) : null}

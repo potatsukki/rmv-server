@@ -20,6 +20,12 @@ describe('Revenue Report query', () => {
 
   it('rejects any other Group By', () => {
     expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'quarter' }).map((issue) => issue.path)).toEqual(['groupBy']);
+    // 2026-12-08: by hour only for one day; the Report Interval is optional and checked.
+    expect(issues({ dateFrom: '2026-12-04', dateTo: '2026-12-04', groupBy: 'hour', interval: 'day' })).toEqual([]);
+    expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'hour' }))
+      .toEqual([{ path: 'groupBy', message: 'Group by hour needs a one-day range' }]);
+    expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-04', groupBy: 'day', interval: 'week' })).toEqual([]);
+    expect(issues({ dateFrom: '2026-12-01', dateTo: '2026-12-04', interval: 'fortnight' }).map((issue) => issue.path)).toEqual(['interval']);
   });
 
   it.each(['2026-02-30', '12/01/2026', '2026-12-1', ''])('rejects the date %j', (dateFrom) => {

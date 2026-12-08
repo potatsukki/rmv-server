@@ -12,14 +12,24 @@ const TZ = 'Asia/Manila';
 /** Larger amounts are test/garbage data, left out of every revenue figure. */
 export const MAX_REPORTABLE_PAYMENT_AMOUNT = 999_999_999;
 
-export const REVENUE_GROUP_BY = ['day', 'week', 'month', 'year'] as const;
+/** `hour` (2026-12-08): a one-day report by Manila hour (the Daily interval). */
+export const REVENUE_GROUP_BY = ['hour', 'day', 'week', 'month', 'year'] as const;
 export type RevenueGroupBy = (typeof REVENUE_GROUP_BY)[number];
+
+/**
+ * The web's Report Interval (2026-12-08). It changes no data except one rule: Weekly (Sunday to
+ * Saturday, "Sun to Sat") lists every day so far, ₱0 days included; every other interval lists only
+ * the hours/days/months that have payments.
+ */
+export const REVENUE_INTERVALS = ['day', 'week', 'month', 'year', 'custom'] as const;
+export type RevenueInterval = (typeof REVENUE_INTERVALS)[number];
+export const REVENUE_WEEK_LABEL = 'Sun to Sat';
 
 /** Same cap as the Transaction History CSV export. Totals always count every payment. */
 export const REVENUE_REPORT_ROW_LIMIT = 5000;
 /** A range may cover at most about ten years. */
 export const REVENUE_REPORT_MAX_DAYS = 3660;
-/** Up to this many days/weeks/months/years, periods without payments are listed with P0 (same as the web graph's bar limit). */
+/** Weekly only: up to this many days, days without payments are listed with P0. */
 export const REVENUE_REPORT_ZERO_PERIOD_LIMIT = 62;
 
 export interface RevenueRow {
@@ -69,8 +79,12 @@ export interface RevenueReport {
   dateFrom: string;
   dateTo: string;
   groupBy: RevenueGroupBy;
+  /** The Report Interval the web asked for, when it sent one. */
+  interval?: RevenueInterval;
   /** Today in Manila when the report was made. */
   today: string;
+  /** Payments up to this moment (ISO): now when the range ends today, else the end of dateTo in Manila. */
+  cutoffAt: string;
   totals: RevenueTotals & { byMethod: RevenueMethodTotal[] };
   groups: RevenueGroup[];
   /** Rows listed in the groups (at most REVENUE_REPORT_ROW_LIMIT). */
@@ -135,6 +149,17 @@ function addMonths(month: string, months: number): string {
   return toDay(new Date(Date.UTC(year, monthNumber - 1 + months, 1))).slice(0, 7);
 }
 
+/** The Manila hour (0-23) of a moment. */
+export function manilaHour(value: Date | string): number {
+  return Number(formatInTimeZone(new Date(value), TZ, 'H'));
+}
+
+/** The latest moment a report covers: now when it ends today, else the last millisecond of dateTo (Manila). */
+export function revenueCutoff(dateTo: string, now: Date = new Date()): Date {
+  const endOfDay = manilaRangeBounds(dateTo, dateTo).$lte;
+  return manilaDay(now) === dateTo && now < endOfDay ? now : endOfDay;
+}
+
 /** The first day of the day/week/month/year holding the day. */
 export function periodStart(day: string, groupBy: RevenueGroupBy): string {
   if (groupBy === 'week') return weekStart(day);
@@ -181,7 +206,39 @@ export function formatReportDay(day: string): string {
   return `${month}/${date}/${year}`;
 }
 
-export const GROUP_BY_LABELS: Record<RevenueGroupBy, string> = { day: 'Day', week: 'Week', month: 'Month', year: 'Year' };
+export const GROUP_BY_LABELS: Record<RevenueGroupBy, string> = { hour: 'Hour', day: 'Day', week: 'Week', month: 'Month', year: 'Year' };
+
+const clockHour = (hour: number, minutes: string) => `${hour % 12 || 12}:${minutes} ${hour < 12 ? 'AM' : 'PM'}`;
+
+/** "12/08/2026, 12:00 AM - 11:59 PM" for one day, "12/01/2026 - 12/08/2026" for more (2026-12-08). */
+export function formatReportRange(dateFrom: string, dateTo: string): string {
+  return dateFrom === dateTo
+    ? `${formatReportDay(dateFrom)}, 12:00 AM - 11:59 PM`
+    : `${formatReportDay(dateFrom)} - ${formatReportDay(dateTo)}`;
+}
+
+/**
+ * "1:30 PM" when the report ends today and stops counting before the day is over (Manila time), else null.
+ */
+export function revenueCutoffTime(report: Pick<RevenueReport, 'dateTo' | 'today' | 'cutoffAt'>): string | null {
+  if (report.dateTo !== report.today || !report.cutoffAt) return null;
+  const cutoff = new Date(report.cutoffAt);
+  if (Number.isNaN(cutoff.getTime()) || cutoff >= manilaRangeBounds(report.dateTo, report.dateTo).$lte) return null;
+  return formatInTimeZone(cutoff, TZ, 'h:mm a');
+}
+
+/**
+ * The total's name (2026-12-08): Daily revenue; Week/Month/Year-to-date revenue until the range reaches
+ * the last day of its week (Saturday), month or year, then Weekly/Monthly/Yearly revenue; Custom = Total revenue.
+ */
+export function revenueTotalLabel(interval: RevenueInterval | undefined, dateTo: string): string {
+  const date = toUtcDate(dateTo);
+  if (interval === 'day') return 'Daily revenue';
+  if (interval === 'week') return date.getUTCDay() === 6 ? 'Weekly revenue' : 'Week-to-date revenue';
+  if (interval === 'month') return dateTo === lastDayOfMonth(dateTo.slice(0, 7)) ? 'Monthly revenue' : 'Month-to-date revenue';
+  if (interval === 'year') return dateTo.slice(5) === '12-31' ? 'Yearly revenue' : 'Year-to-date revenue';
+  return 'Total revenue';
+}
 
 const METHOD_LABELS: Record<string, string> = {
   cash: 'Cash', gcash: 'GCash', qrph: 'QR Ph', paymongo: 'PayMongo', bank_transfer: 'Bank Transfer', unspecified: 'Unspecified',
@@ -195,8 +252,20 @@ export function revenueReportFileName(query: { dateFrom: string; dateTo: string;
 
 // ── Groups ──
 
-/** The day/week/month/year a Manila day falls in, cut to the report range. */
-export function revenueBucket(day: string, groupBy: RevenueGroupBy, rangeFrom: string, rangeTo: string) {
+/**
+ * The hour/day/week/month/year a payment falls in, cut to the report range. `receivedAt` is needed for
+ * `hour` (the Manila hour of that moment).
+ */
+export function revenueBucket(day: string, groupBy: RevenueGroupBy, rangeFrom: string, rangeTo: string, receivedAt?: string) {
+  if (groupBy === 'hour') {
+    const hour = receivedAt ? manilaHour(receivedAt) : 0;
+    return {
+      key: `hour:${day}T${String(hour).padStart(2, '0')}`,
+      label: `${LONG_DAY.format(toUtcDate(day))}, ${clockHour(hour, '00')} - ${clockHour(hour, '59')}`,
+      dateFrom: day,
+      dateTo: day,
+    };
+  }
   let key: string;
   let start: string;
   let end: string;
@@ -256,27 +325,40 @@ const toPesos = (totals: CentTotals): RevenueTotals => ({
 
 /**
  * Sorts the rows by time, groups them and adds the totals. Groups are oldest first (the graph's order;
- * the table and PDF list them newest first). Up to REVENUE_REPORT_ZERO_PERIOD_LIMIT periods, a period
- * without payments is still listed with P0; on longer ranges empty periods are left out.
+ * the table and PDF list them newest first). Only hours/days/months with at least one payment are listed
+ * (a P0 net total still counts), except Weekly (2026-12-08): every day of the range is listed, P0 days
+ * included, as long as the week has a payment.
  * When the rows exceed the row limit, the newest rows are listed; totals always count every payment.
  */
 export function buildRevenueReport(
   rows: RevenueRow[],
-  query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy },
+  query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy; interval?: RevenueInterval },
   rowLimit = REVENUE_REPORT_ROW_LIMIT,
-  context: { today?: string } = {},
+  context: { today?: string; now?: Date } = {},
 ): RevenueReport {
-  const today = context.today ?? manilaDay(new Date());
-  const sorted = [...rows].sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || a.id.localeCompare(b.id));
+  const now = context.now ?? new Date();
+  const today = context.today ?? manilaDay(now);
+  const cutoff = revenueCutoff(query.dateTo, now);
+  const running = query.dateTo === today;
+  const currentHour = manilaHour(cutoff);
+  // A report that ends today counts payments up to now only (2026-12-08).
+  const counted = running ? rows.filter((row) => new Date(row.receivedAt) <= cutoff) : rows;
+  const sorted = [...counted].sort((a, b) => a.receivedAt.localeCompare(b.receivedAt) || a.id.localeCompare(b.id));
   const total = emptyCents();
   const byMethod = new Map<string, { cents: number; count: number }>();
   const groups = new Map<string, { group: Omit<RevenueGroup, 'totals'>; cents: CentTotals }>();
   const newGroup = (bucket: ReturnType<typeof revenueBucket>) => ({
-    group: { ...bucket, toDate: bucket.dateTo === today && query.dateTo === today, rows: [] as RevenueRow[] },
+    group: {
+      ...bucket,
+      toDate: running && bucket.dateTo === today && (query.groupBy !== 'hour' || bucket.key.endsWith(`T${String(currentHour).padStart(2, '0')}`)),
+      rows: [] as RevenueRow[],
+    },
     cents: emptyCents(),
   });
-  const periods = revenuePeriodStarts(query.dateFrom, query.dateTo, query.groupBy, REVENUE_REPORT_ZERO_PERIOD_LIMIT + 1);
-  // No payment at all: no P0 periods, so the screen and PDF show their "no verified payments" message.
+  const periods = query.interval === 'week' && query.groupBy !== 'hour'
+    ? revenuePeriodStarts(query.dateFrom, query.dateTo, query.groupBy, REVENUE_REPORT_ZERO_PERIOD_LIMIT + 1)
+    : [];
+  // No payment at all: no P0 periods, so the screen and PDF show their "No revenue" message.
   if (sorted.length > 0 && periods.length <= REVENUE_REPORT_ZERO_PERIOD_LIMIT) {
     for (const start of periods) {
       const bucket = revenueBucket(start, query.groupBy, query.dateFrom, query.dateTo);
@@ -294,7 +376,7 @@ export function buildRevenueReport(
     methodTotal.count += 1;
     byMethod.set(method, methodTotal);
 
-    const bucket = revenueBucket(row.day, query.groupBy, query.dateFrom, query.dateTo);
+    const bucket = revenueBucket(row.day, query.groupBy, query.dateFrom, query.dateTo, row.receivedAt);
     let entry = groups.get(bucket.key);
     if (!entry) {
       entry = newGroup(bucket);
@@ -311,7 +393,9 @@ export function buildRevenueReport(
     dateFrom: query.dateFrom,
     dateTo: query.dateTo,
     groupBy: query.groupBy,
+    ...(query.interval ? { interval: query.interval } : {}),
     today,
+    cutoffAt: cutoff.toISOString(),
     totals: {
       ...toPesos(total),
       byMethod: [...byMethod.entries()]

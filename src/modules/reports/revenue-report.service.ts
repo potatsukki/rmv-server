@@ -5,7 +5,7 @@ import {
 } from '../payments/transactions.service.js';
 import {
   MAX_REPORTABLE_PAYMENT_AMOUNT, buildRevenueReport, manilaDay, manilaRangeBounds,
-  type RevenueGroupBy, type RevenueReport, type RevenueRow,
+  type RevenueGroupBy, type RevenueInterval, type RevenueReport, type RevenueRow,
 } from './revenue-report.js';
 
 /**
@@ -120,10 +120,12 @@ export async function loadRevenueRows(dateFrom: string, dateTo: string): Promise
 }
 
 export async function getRevenueReport(
-  query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy },
-  today = manilaDay(new Date()),
+  query: { dateFrom: string; dateTo: string; groupBy: RevenueGroupBy; interval?: RevenueInterval },
+  today?: string,
+  now = new Date(),
 ): Promise<RevenueReport> {
-  return buildRevenueReport(await loadRevenueRows(query.dateFrom, query.dateTo), query, undefined, { today });
+  // One moment for the cutoff and "today", so the rows, totals and labels agree (2026-12-08).
+  return buildRevenueReport(await loadRevenueRows(query.dateFrom, query.dateTo), query, undefined, { today: today ?? manilaDay(now), now });
 }
 
 export interface RevenueReportAuthor {
