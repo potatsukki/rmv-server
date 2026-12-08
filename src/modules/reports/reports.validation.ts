@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { REVENUE_GROUP_BY, REVENUE_REPORT_MAX_DAYS, daysBetween, isCalendarDay, manilaDay } from './revenue-report.js';
+import { REVENUE_GROUP_BY, REVENUE_INTERVALS, REVENUE_REPORT_MAX_DAYS, daysBetween, isCalendarDay, manilaDay } from './revenue-report.js';
 
 const reportDay = z.string().refine(isCalendarDay, 'Use a real date as YYYY-MM-DD');
 // The range checks only judge two valid days; a bad day already has its own message.
@@ -12,7 +12,14 @@ export const revenueReportQuerySchema = z.object({
   dateFrom: reportDay,
   dateTo: reportDay,
   groupBy: z.enum(REVENUE_GROUP_BY).default('day'),
+  // The web's Report Interval (2026-12-08): Weekly lists its P0 days and the PDF says "Sun to Sat".
+  interval: z.enum(REVENUE_INTERVALS).optional(),
 })
+  // By hour only for one day (the Daily interval), at most 24 groups.
+  .refine((query) => query.groupBy !== 'hour' || !validDays(query) || query.dateFrom === query.dateTo, {
+    message: 'Group by hour needs a one-day range',
+    path: ['groupBy'],
+  })
   .refine((query) => !validDays(query) || query.dateFrom <= query.dateTo, {
     message: 'The From date must be on or before the To date',
     path: ['dateTo'],

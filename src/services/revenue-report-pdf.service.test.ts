@@ -72,27 +72,51 @@ describe('Revenue Report PDF', () => {
     expect(pageCount(pdf)).toBe(1);
   }, 30_000);
 
-  // 2026-12-05: newest period first, the current one marked To Date, periods without payments with P0.
-  it('lists periods newest first, marks the current one To Date and prints empty periods with P0', async () => {
-    const report = buildRevenueReport(rows(2), { dateFrom: '2026-11-16', dateTo: '2026-12-05', groupBy: 'week' }, undefined, { today: '2026-12-05' });
-    const text = pageTexts(await generateRevenueReportPdf({ report, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z') })).join('');
-    const order = ['Nov 30 - Dec 5, 2026 (To Date)', 'Nov 23 - Nov 29, 2026', 'Nov 16 - Nov 22, 2026']
+  // 2026-12-08: newest period first, the current one marked To Date; Weekly (Sun to Sat) prints its P0 days,
+  // the other intervals print only the days with payments.
+  it('Weekly: newest day first, To Date, P0 days printed, "Sun to Sat" beside the dates', async () => {
+    const author = { generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z') };
+    const report = buildRevenueReport(rows(2), { dateFrom: '2026-11-29', dateTo: '2026-12-05', groupBy: 'day', interval: 'week' }, undefined, { today: '2026-12-05' });
+    // Seven day groups run onto a second page; pages come out in no set order, so put them in page order first.
+    const pageNumber = (page: string) => Number(/Page (\d+) of/.exec(page)?.[1] ?? 0);
+    const text = pageTexts(await generateRevenueReportPdf({ report, ...author })).sort((a, b) => pageNumber(a) - pageNumber(b)).join('');
+    const order = ['Saturday, December 5, 2026 (To Date)', 'Wednesday, December 2, 2026', 'Sunday, November 29, 2026 Totals']
       .map((label) => text.indexOf(label));
     expect(order.every((index) => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(text).toContain('No verified payments.');
-    expect(text).toContain('Nov 16 - Nov 22, 2026 Totals (0 payments)');
+    expect(text).toContain('Sunday, November 29, 2026 Totals (0 payments)');
+    expect(text).toContain('Date range: 11/29/2026 - 12/05/2026  |  Sun to Sat');
+    expect(text).toContain('Grand Total - Weekly revenue (2 payments)');
+
+    const monthly = buildRevenueReport(rows(2), { dateFrom: '2026-12-01', dateTo: '2026-12-05', groupBy: 'day', interval: 'month' }, undefined, { today: '2026-12-05' });
+    const monthText = pageTexts(await generateRevenueReportPdf({ report: monthly, ...author })).join('');
+    expect(monthText).not.toContain('No verified payments.');
+    expect(monthText).not.toContain('Sun to Sat');
+    expect(monthText).not.toContain('Saturday, December 5, 2026');
+    expect(monthText).toContain('Grand Total - Month-to-date revenue (2 payments)');
+  }, 30_000);
+
+  it('Daily: one day by hour, the full-day range and the "through" time', async () => {
+    const now = new Date('2026-12-08T05:30:00.000Z'); // 1:30 PM Manila
+    const hourRows = rows(1).map((row) => ({ ...row, receivedAt: '2026-12-08T00:15:00.000Z', day: '2026-12-08' })); // 8:15 AM
+    const report = buildRevenueReport(hourRows, { dateFrom: '2026-12-08', dateTo: '2026-12-08', groupBy: 'hour', interval: 'day' }, undefined, { now });
+    const text = pageTexts(await generateRevenueReportPdf({ report, generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: now, logoSrc: null })).join('');
+    expect(text).toContain('Date range: 12/08/2026, 12:00 AM - 11:59 PMGroup By: HourRevenue through 1:30 PM (PHT)');
+    expect(text).toContain('Tuesday, December 8, 2026, 8:00 AM - 8:59 AM Totals (1 payment)');
+    expect(text).toContain('Grand Total - Daily revenue (1 payment)');
   }, 30_000);
 
   it('renders an empty range without the logo: the empty message, P0 Grand Total and the signature', async () => {
     const pdf = await generateRevenueReportPdf({ ...pdfData(0), logoSrc: null });
     expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
     expect(pageCount(pdf)).toBe(1);
-    expect(pageTexts(pdf)[0]).toMatch(/No verified payments in this date range\.Grand Total \(0 payments\)0\.000\.000\.00Prepared bySean Patrick ReyesCashier/);
+    expect(pageTexts(pdf)[0]).toMatch(/No revenue for this date range\.Grand Total - Total revenue \(0 payments\)0\.000\.000\.00Prepared bySean Patrick ReyesCashier/);
   }, 30_000);
 
   // 2026-12-05: the dates covered and the time the PDF was made are two lines (a Nov 30 payment stays in November).
   // 2026-12-06: the header gives the dates only, with no range label ("Month to date", "Last 7 days").
+  // 2026-12-08: a report made after its last day has no "Revenue through" line.
   it('shows the coverage apart from the generation time, dates only with no range label', async () => {
     const author = { generatedBy: { name: 'Sean Patrick Reyes', role: 'Cashier' }, generatedAt: new Date('2026-12-05T07:00:00Z'), logoSrc: null };
     const nov30 = rows(1).map((row) => ({ ...row, receivedAt: '2026-11-30T15:59:59.000Z', day: '2026-11-30' }));
@@ -122,7 +146,7 @@ describe('Revenue Report PDF', () => {
       expect(page).not.toContain('Generated by');
       expect(page).toContain('Dec 4, 2026, 3:15 PMPage ');
       if (page.includes(`Page ${pages.length} of ${pages.length}`)) {
-        expect(page).toMatch(/Grand Total \(150 payments\).*Prepared bySean Patrick ReyesCashier/);
+        expect(page).toMatch(/Grand Total - Total revenue \(150 payments\).*Prepared bySean Patrick ReyesCashier/);
       } else {
         expect(page).not.toContain('Prepared by');
         expect(page).not.toContain('Sean Patrick Reyes');
@@ -147,7 +171,7 @@ describe('Revenue Report PDF', () => {
       expect(text).toContain(`December 2026 (continued)DateOR No.`);
       expect(text).toContain(columns);
     }
-    expect(pages.filter((text) => text.includes('Grand Total (150 payments)'))).toHaveLength(1);
+    expect(pages.filter((text) => text.includes('Grand Total - Total revenue (150 payments)'))).toHaveLength(1);
   }, 60_000);
 
   it('has no Shop Drawing or Revision Fee column: both count under Project Payment (2026-12-04, 2026-12-05)', async () => {
