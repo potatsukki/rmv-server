@@ -2,14 +2,14 @@ import React from 'react';
 import { Document, Image, Page, StyleSheet, Text, View, type Styles } from '@react-pdf/renderer';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
-  GROUP_BY_LABELS, REVENUE_WEEK_LABEL, formatMethod, formatReportDay, formatReportRange, revenueCutoffTime, revenueTotalLabel,
+  REVENUE_WEEK_LABEL, formatMethod, formatReportDay, formatReportRange, revenueTotalLabel,
   type RevenueGroup, type RevenueReport, type RevenueRow, type RevenueTotals,
 } from '../modules/reports/revenue-report.js';
 import type { TransactionType } from '../modules/payments/transactions.service.js';
 import type { RevenueReportAuthor } from '../modules/reports/revenue-report.service.js';
 
 /**
- * Revenue Report PDF (2026-12-04), laid out like the user's sample: title, date range and Group By on
+ * Revenue Report PDF (2026-12-04), laid out like the user's sample: title and date range on
  * the left, the logo on the right, then per group a bold header, the
  * column headers, the rows and a "... Totals" line. A4 landscape. ASCII text only, because the
  * built-in Helvetica has no peso sign; amounts are in PHP.
@@ -59,7 +59,7 @@ const s = StyleSheet.create({
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 },
   title: { fontSize: 20, fontFamily: 'Helvetica-Bold', marginBottom: 4 },
   meta: { fontSize: 11, marginBottom: 1.5 },
-  metaMuted: { fontSize: 8, color: '#555', marginTop: 3 },
+  headerNote: { fontSize: 8, color: '#000', marginTop: 3 },
   brand: { alignItems: 'center', width: 144 },
   // rmv-report-logo.png is 800 x 307 (RMV + "STAINLESS STEEL FABRICATION"); keep that shape.
   logo: { width: 132, height: 50.655 },
@@ -193,10 +193,7 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
   const { report } = data;
   // One day = "12/08/2026, 12:00 AM - 11:59 PM"; Weekly adds "Sun to Sat" (2026-12-08).
   const range = `${formatReportRange(report.dateFrom, report.dateTo)}${report.interval === 'week' ? `  |  ${REVENUE_WEEK_LABEL}` : ''}`;
-  const groupBy = GROUP_BY_LABELS[report.groupBy];
   const totalLabel = revenueTotalLabel(report.interval, report.dateTo);
-  const cutoffTime = revenueCutoffTime(report);
-  const through = cutoffTime ? `Revenue through ${cutoffTime} (PHT)` : null;
   const generatedAt = formatInTimeZone(data.generatedAt, TZ, 'MMM d, yyyy, h:mm a');
   // Page each group starts on, filled in while the PDF is paged (see GroupSection).
   const startPages = new Map<string, number>();
@@ -223,19 +220,16 @@ export function RevenueReportDocument({ data }: { data: RevenueReportPdfData }) 
         <Text
           style={s.running}
           fixed
-          render={({ pageNumber }) => (pageNumber > 1 ? `Revenue Report  |  Date range: ${range}  |  Group By: ${groupBy}  (continued)` : '')}
+          render={({ pageNumber }) => (pageNumber > 1 ? `Revenue Report  |  Date range: ${range}  (continued)` : '')}
         />
 
         <View style={s.header}>
           <View>
             <Text style={s.title}>Revenue Report</Text>
             <Text style={s.meta}>Date range: {range}</Text>
-            <Text style={s.meta}>Group By: {groupBy}</Text>
-            {/* A report that ends today counts payments up to the moment it was made (2026-12-08). */}
-            {through ? <Text style={s.meta}>{through}</Text> : null}
             {/* When the PDF was made, apart from the dates it covers (a Nov 1-30 report saved on Dec 5). */}
-            <Text style={s.metaMuted}>Generated: {generatedAt}</Text>
-            <Text style={s.metaMuted}>Amounts in PHP  |  Verified payments only, by the date received</Text>
+            <Text style={s.headerNote}>Generated: {generatedAt}</Text>
+            <Text style={s.headerNote}>Amounts in PHP  |  Verified payments only, by the date received</Text>
           </View>
           <View style={s.brand}>
             {data.logoSrc ? <Image src={data.logoSrc} style={s.logo} /> : null}
